@@ -5,7 +5,12 @@
  *
  * font: see http://freedesktop.org/software/fontconfig/fontconfig-user.html
  */
-static char *font = "mono:pixelsize=12:antialias=true:autohint=true";
+
+// THIS ONE IS THE OLD CONFIG FOR THE FONTS, UNCOMMENT IF NEEDED
+// static char *font = "mono:pixelsize=12:antialias=true:autohint=true";
+
+// THIS IS THE NEW ONE, UNCOMMENT IF YOU WANT TO USE IT
+static char *font = "JetBrainsMono NF:pixelsize=12:antialias=true:autohint=true";
 static char *font2[] = { "NotoColorEmoji:pixelsize=10:antialias=true:autohint=true" };
 static int borderpx = 2;
 
@@ -554,4 +559,3 @@ static char ascii_printable[] =
 	" !\"#$%&'()*+,-./0123456789:;<=>?"
 	"@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_"
 	"`abcdefghijklmnopqrstuvwxyz{|}~";
-
