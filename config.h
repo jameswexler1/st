@@ -40,7 +40,7 @@ static float chscale = 1.0;
  *
  * More advanced example: L" `'\"()[]{}"
  */
-wchar_t *worddelimiters = L" ";
+wchar_t *worddelimiters = L" \t";
 
 /* selection timeouts (in milliseconds) */
 static unsigned int doubleclicktimeout = 300;
@@ -49,9 +49,17 @@ static unsigned int tripleclicktimeout = 600;
 /* alt screens */
 int allowaltscreen = 1;
 
-/* allow certain non-interactive (insecure) window operations such as:
-   setting the clipboard text */
+/* Allow non-interactive window operations other than clipboard writes. */
 int allowwindowops = 0;
+
+/* OSC 52 clipboard writes are useful over ssh/tmux; clipboard reads stay off. */
+int allowosc52 = 1;
+
+/* Keep PRIMARY for middle-click and mirror completed selections to CLIPBOARD. */
+static int copyonselect = 1;
+
+/* Suppress intermediate frames during synchronized-output updates. */
+static unsigned int su_timeout = 200;
 
 /*
  * draw latency range in ms - from new content/keypress/etc until drawing.
@@ -59,7 +67,7 @@ int allowwindowops = 0;
  * near minlatency, but it waits longer for slow updates to avoid partial draw.
  * low minlatency will tear/flicker more, as it can "detect" idle too early.
  */
-static double minlatency = 8;
+static double minlatency = 2;
 static double maxlatency = 33;
 
 /*
@@ -152,6 +160,9 @@ unsigned int defaultbg = 258;
 unsigned int defaultcs = 256;
 unsigned int defaultrcs = 257;
 unsigned int background = 258;
+/* Reverse the active Xresources colors, so selection follows pywal. */
+unsigned int selectionbg = 259;
+unsigned int selectionfg = 258;
 
 /*
  * Default shape of cursor
@@ -189,6 +200,12 @@ static unsigned int defaultattr = 11;
  */
 static uint forcemousemod = ShiftMask;
 
+/* Ctrl-click a URL to open it without a chooser. */
+static uint urlclickmod = ControlMask;
+static char *urlopener = "xdg-open";
+/* 0 hides OSC 8 decoration; 1-5 use the matching underline style. */
+static int hyperlinkstyle = 4;
+
 /*
  * Xresources preferences to load at startup
  */
@@ -216,16 +233,20 @@ ResourcePref resources[] = {
 		{ "cursorColor",  STRING,  &colorname[256] },
 		{ "termname",     STRING,  &termname },
 		{ "shell",        STRING,  &shell },
-		{ "minlatency",   INTEGER, &minlatency },
-		{ "maxlatency",   INTEGER, &maxlatency },
-		{ "blinktimeout", INTEGER, &blinktimeout },
+		{ "minlatency",   DOUBLE,  &minlatency },
+		{ "maxlatency",   DOUBLE,  &maxlatency },
+		{ "blinktimeout", UNSIGNED,&blinktimeout },
 		{ "bellvolume",   INTEGER, &bellvolume },
-		{ "tabspaces",    INTEGER, &tabspaces },
+		{ "tabspaces",    UNSIGNED,&tabspaces },
 		{ "borderpx",     INTEGER, &borderpx },
 		{ "cwscale",      FLOAT,   &cwscale },
 		{ "chscale",      FLOAT,   &chscale },
 		{ "alpha",        FLOAT,   &alpha },
 		{ "alphaOffset",  FLOAT,   &alphaOffset },
+		{ "allowOsc52",   INTEGER, &allowosc52 },
+		{ "copyOnSelect", INTEGER, &copyonselect },
+		{ "syncTimeout",  UNSIGNED,&su_timeout },
+		{ "hyperlinkStyle", INTEGER, &hyperlinkstyle },
 };
 
 /*
@@ -234,13 +255,13 @@ ResourcePref resources[] = {
  */
 static MouseShortcut mshortcuts[] = {
 	/* mask                 button   function        argument       release */
-	{ XK_NO_MOD,            Button4, kscrollup,      {.i = 1} },
-	{ XK_NO_MOD,            Button5, kscrolldown,    {.i = 1} },
+	{ XK_NO_MOD,            Button4, kscrollup,      {.i = 3},           0 },
+	{ XK_NO_MOD,            Button5, kscrolldown,    {.i = 3},           0 },
 	{ XK_ANY_MOD,           Button2, selpaste,       {.i = 0},      1 },
-	{ ShiftMask,            Button4, ttysend,        {.s = "\033[5;2~"} },
-	{ XK_ANY_MOD,           Button4, ttysend,        {.s = "\031"} },
-	{ ShiftMask,            Button5, ttysend,        {.s = "\033[6;2~"} },
-	{ XK_ANY_MOD,           Button5, ttysend,        {.s = "\005"} },
+	{ ShiftMask,            Button4, ttysend,        {.s = "\033[5;2~"}, 0 },
+	{ XK_ANY_MOD,           Button4, ttysend,        {.s = "\031"},     0 },
+	{ ShiftMask,            Button5, ttysend,        {.s = "\033[6;2~"}, 0 },
+	{ XK_ANY_MOD,           Button5, ttysend,        {.s = "\005"},     0 },
 };
 
 /* Internal keyboard shortcuts. */
@@ -260,15 +281,18 @@ static Shortcut shortcuts[] = {
 	{ TERMMOD,              XK_Prior,       zoom,           {.f = +1} },
 	{ TERMMOD,              XK_Next,        zoom,           {.f = -1} },
 	{ TERMMOD,              XK_Home,        zoomreset,      {.f =  0} },
+	{ TERMMOD,              XK_parenright,  zoomreset,      {.f =  0} },
 	{ TERMMOD,              XK_C,           clipcopy,       {.i =  0} },
 	{ TERMMOD,              XK_V,           clippaste,      {.i =  0} },
 	{ MODKEY,               XK_c,           clipcopy,       {.i =  0} },
 	{ ShiftMask,            XK_Insert,      clippaste,      {.i =  0} },
 	{ MODKEY,               XK_v,           clippaste,      {.i =  0} },
-	{ ShiftMask,            XK_Insert,      selpaste,       {.i =  0} },
+	{ MODKEY,               XK_p,           selpaste,       {.i =  0} },
 	{ TERMMOD,              XK_Num_Lock,    numlock,        {.i =  0} },
 	{ ShiftMask,            XK_Page_Up,     kscrollup,      {.i = -1} },
 	{ ShiftMask,            XK_Page_Down,   kscrolldown,    {.i = -1} },
+	{ ShiftMask,            XK_Home,        kscrollup,      {.i = INT_MAX} },
+	{ ShiftMask,            XK_End,         kscrolldown,    {.i = INT_MAX} },
 	{ MODKEY,               XK_Page_Up,     kscrollup,      {.i = -1} },
 	{ MODKEY,               XK_Page_Down,   kscrolldown,    {.i = -1} },
 	{ MODKEY,               XK_k,           kscrollup,      {.i =  1} },

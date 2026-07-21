@@ -8,14 +8,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #include <wchar.h>
+#include <wctype.h>
 
 #include "st.h"
 #include "win.h"
@@ -33,9 +36,11 @@
 #define UTF_SIZ       4
 #define ESC_BUF_SIZ   (128*UTF_SIZ)
 #define ESC_ARG_SIZ   16
+#define CSI_SUBARG_SIZ 6
 #define STR_BUF_SIZ   ESC_BUF_SIZ
 #define STR_ARG_SIZ   ESC_ARG_SIZ
-#define HISTSIZE      2000
+#define HISTSIZE      5000
+#define HYPERLINK_MAX 4096
 
 /* macros */
 #define IS_SET(flag)		((term.mode & (flag)) != 0)
@@ -46,7 +51,8 @@
 #define TLINE(y)		((y) < term.scr ? term.hist[((y) + term.histi - \
 				term.scr + HISTSIZE + 1) % HISTSIZE] : \
 				term.line[(y) - term.scr])
-#define TLINE_HIST(y)           ((y) <= HISTSIZE-term.row+2 ? term.hist[(y)] : term.line[(y-HISTSIZE+term.row-3)])
+#define HLINE(y)		(term.hist[(term.histi - term.histn + 1 + (y) + \
+				HISTSIZE) % HISTSIZE])
 
 enum term_mode {
 	MODE_WRAP        = 1 << 0,
@@ -56,6 +62,7 @@ enum term_mode {
 	MODE_ECHO        = 1 << 4,
 	MODE_PRINT       = 1 << 5,
 	MODE_UTF8        = 1 << 6,
+	MODE_SYNC        = 1 << 7,
 };
 
 enum cursor_movement {
@@ -123,6 +130,7 @@ typedef struct {
 	Line *alt;    /* alternate screen */
 	Line hist[HISTSIZE]; /* history buffer */
 	int histi;    /* history index */
+	int histn;    /* number of valid history lines */
 	int scr;      /* scroll back */
 	int *dirty;   /* dirtyness of lines */
 	TCursor c;    /* cursor */
@@ -146,6 +154,8 @@ typedef struct {
 	size_t len;            /* raw string length */
 	char priv;
 	int arg[ESC_ARG_SIZ];
+	int subarg[ESC_ARG_SIZ][CSI_SUBARG_SIZ];
+	uchar nsubarg[ESC_ARG_SIZ];
 	int narg;              /* nb of args */
 	char mode[2];
 } CSIEscape;
@@ -188,6 +198,7 @@ static void tdeleteline(int);
 static void tinsertblank(int);
 static void tinsertblankline(int);
 static int tlinelen(int);
+static int linelen(Line);
 static void tmoveto(int, int);
 static void tmoveato(int, int);
 static void tnewline(int);
@@ -207,8 +218,11 @@ static void tcontrolcode(uchar );
 static void tdectest(char );
 static void tdefutf8(char);
 static int32_t tdefcolor(const int *, int *, int);
+static int32_t tdefcolorcolon(int);
 static void tdeftran(char);
 static void tstrsequence(uchar);
+static void tsethyperlink(const char *);
+static void tresethyperlinks(void);
 
 static void drawregion(int, int, int, int);
 
@@ -222,7 +236,7 @@ static char utf8encodebyte(Rune, size_t);
 static size_t utf8validate(Rune *, size_t);
 
 static char *base64dec(const char *);
-static char base64dec_getc(const char **);
+static int base64dec_getc(const char **);
 
 static ssize_t xwrite(int, const char *, size_t);
 
@@ -234,11 +248,71 @@ static STREscape strescseq;
 static int iofd = 1;
 static int cmdfd;
 static pid_t pid;
+static volatile sig_atomic_t childpending;
+static struct timespec synctime;
+static char *hyperlinks[HYPERLINK_MAX];
+static size_t nhyperlinks;
 
 static const uchar utfbyte[UTF_SIZ + 1] = {0x80,    0, 0xC0, 0xE0, 0xF0};
 static const uchar utfmask[UTF_SIZ + 1] = {0xC0, 0x80, 0xE0, 0xF0, 0xF8};
 static const Rune utfmin[UTF_SIZ + 1] = {       0,    0,  0x80,  0x800,  0x10000};
 static const Rune utfmax[UTF_SIZ + 1] = {0x10FFFF, 0x7F, 0x7FF, 0xFFFF, 0x10FFFF};
+
+static void
+tsethyperlink(const char *uri)
+{
+	size_t i;
+
+	if (!uri || !uri[0]) {
+		term.c.attr.link = 0;
+		return;
+	}
+	for (i = 0; i < nhyperlinks; i++) {
+		if (!strcmp(hyperlinks[i], uri)) {
+			term.c.attr.link = i + 1;
+			return;
+		}
+	}
+	if (nhyperlinks == HYPERLINK_MAX) {
+		term.c.attr.link = 0;
+		return;
+	}
+	hyperlinks[nhyperlinks] = xstrdup(uri);
+	term.c.attr.link = ++nhyperlinks;
+}
+
+static void
+tresethyperlinks(void)
+{
+	size_t i;
+
+	for (i = 0; i < nhyperlinks; i++) {
+		free(hyperlinks[i]);
+		hyperlinks[i] = NULL;
+	}
+	nhyperlinks = 0;
+}
+
+static void
+tsync(int set)
+{
+	MODBIT(term.mode, set, MODE_SYNC);
+	if (set)
+		clock_gettime(CLOCK_MONOTONIC, &synctime);
+}
+
+int
+tinsync(unsigned int timeout)
+{
+	struct timespec now;
+
+	if (IS_SET(MODE_SYNC) &&
+	    clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
+	    TIMEDIFF(now, synctime) >= timeout)
+		term.mode &= ~MODE_SYNC;
+
+	return IS_SET(MODE_SYNC);
+}
 
 ssize_t
 xwrite(int fd, const char *s, size_t len)
@@ -280,8 +354,6 @@ xrealloc(void *p, size_t len)
 char *
 xstrdup(const char *s)
 {
-	if ((s = strdup(s)) == NULL)
-		die("strdup: %s\n", strerror(errno));
 	char *p;
 
 	if ((p = strdup(s)) == NULL)
@@ -360,12 +432,29 @@ utf8validate(Rune *u, size_t i)
 	return i;
 }
 
-char
+int
 base64dec_getc(const char **src)
 {
-	while (**src && !isprint((unsigned char)**src))
+	unsigned char c;
+
+	while (**src && isspace((unsigned char)**src))
 		(*src)++;
-	return **src ? *((*src)++) : '=';  /* emulate padding if string ends */
+	if (!**src)
+		return -1; /* allow omitted padding */
+	c = (unsigned char)*((*src)++);
+	if (BETWEEN(c, 'A', 'Z'))
+		return c - 'A';
+	if (BETWEEN(c, 'a', 'z'))
+		return c - 'a' + 26;
+	if (BETWEEN(c, '0', '9'))
+		return c - '0' + 52;
+	if (c == '+')
+		return 62;
+	if (c == '/')
+		return 63;
+	if (c == '=')
+		return -1;
+	return -2;
 }
 
 char *
@@ -373,37 +462,41 @@ base64dec(const char *src)
 {
 	size_t in_len = strlen(src);
 	char *result, *dst;
-	static const char base64_digits[256] = {
-		[43] = 62, 0, 0, 0, 63, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
-		0, 0, 0, -1, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
-		13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 0, 0, 0, 0,
-		0, 0, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-		40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51
-	};
 
-	if (in_len % 4)
-		in_len += 4 - (in_len % 4);
-	result = dst = xmalloc(in_len / 4 * 3 + 1);
+	result = dst = xmalloc(in_len + 1);
 	while (*src) {
-		int a = base64_digits[(unsigned char) base64dec_getc(&src)];
-		int b = base64_digits[(unsigned char) base64dec_getc(&src)];
-		int c = base64_digits[(unsigned char) base64dec_getc(&src)];
-		int d = base64_digits[(unsigned char) base64dec_getc(&src)];
+		int a = base64dec_getc(&src);
+		int b = base64dec_getc(&src);
+		int c = base64dec_getc(&src);
+		int d = base64dec_getc(&src);
 
-		/* invalid input. 'a' can be -1, e.g. if src is "\n" (c-str) */
-		if (a == -1 || b == -1)
-			break;
+		if (a < 0 || b < 0)
+			goto invalid;
 
 		*dst++ = (a << 2) | ((b & 0x30) >> 4);
-		if (c == -1)
+		if (c == -1) {
+			if (d != -1)
+				goto invalid;
 			break;
+		}
+		if (c < 0)
+			goto invalid;
 		*dst++ = ((b & 0x0f) << 4) | ((c & 0x3c) >> 2);
 		if (d == -1)
 			break;
+		if (d < 0)
+			goto invalid;
 		*dst++ = ((c & 0x03) << 6) | d;
 	}
+	while (*src)
+		if (!isspace((unsigned char)*src++))
+			goto invalid;
 	*dst = '\0';
 	return result;
+
+invalid:
+	free(result);
+	return NULL;
 }
 
 void
@@ -415,31 +508,23 @@ selinit(void)
 }
 
 int
-tlinelen(int y)
+linelen(Line line)
 {
 	int i = term.col;
 
-	if (TLINE(y)[i - 1].mode & ATTR_WRAP)
+	if (i > 0 && line[i - 1].mode & ATTR_WRAP)
 		return i;
 
-	while (i > 0 && TLINE(y)[i - 1].u == ' ')
+	while (i > 0 && line[i - 1].u == ' ')
 		--i;
 
 	return i;
 }
 
 int
-tlinehistlen(int y)
+tlinelen(int y)
 {
-	int i = term.col;
-
-	if (TLINE_HIST(y)[i - 1].mode & ATTR_WRAP)
-		return i;
-
-	while (i > 0 && TLINE_HIST(y)[i - 1].u == ' ')
-		--i;
-
-	return i;
+	return linelen(TLINE(y));
 }
 
 void
@@ -610,13 +695,17 @@ char *
 getsel(void)
 {
 	char *str, *ptr;
-	int y, bufsize, lastx, linelen;
+	int y, lastx, linelen, wrapped;
+	size_t bufsize, lines;
 	const Glyph *gp, *last;
 
 	if (sel.ob.x == -1)
 		return NULL;
 
-	bufsize = (term.col+1) * (sel.ne.y-sel.nb.y+1) * UTF_SIZ;
+	lines = (size_t)(sel.ne.y - sel.nb.y + 1);
+	if (lines > SIZE_MAX / ((size_t)term.col + 1) / UTF_SIZ)
+		die("selection is too large\n");
+	bufsize = ((size_t)term.col + 1) * lines * UTF_SIZ;
 	ptr = str = xmalloc(bufsize);
 
 	/* append every set & selected glyph to the selection */
@@ -634,14 +723,17 @@ getsel(void)
 			lastx = (sel.ne.y == y) ? sel.ne.x : term.col-1;
 		}
 		last = &TLINE(y)[MIN(lastx, linelen-1)];
-		while (last >= gp && last->u == ' ')
+		wrapped = TLINE(y)[linelen - 1].mode & ATTR_WRAP;
+		while (last > gp && last->u == ' ')
 			--last;
 
-		for ( ; gp <= last; ++gp) {
-			if (gp->mode & ATTR_WDUMMY)
-				continue;
+		if (last != gp || last->u != ' ') {
+			for ( ; gp <= last; ++gp) {
+				if (gp->mode & ATTR_WDUMMY)
+					continue;
 
-			ptr += utf8encode(gp->u, ptr);
+				ptr += utf8encode(gp->u, ptr);
+			}
 		}
 
 		/*
@@ -654,11 +746,85 @@ getsel(void)
 		 * FIXME: Fix the computer world.
 		 */
 		if ((y < sel.ne.y || lastx >= linelen) &&
-		    (!(last->mode & ATTR_WRAP) || sel.type == SEL_RECTANGULAR))
+		    (!wrapped || sel.type == SEL_RECTANGULAR))
 			*ptr++ = '\n';
 	}
 	*ptr = 0;
 	return str;
+}
+
+char *
+geturl(int col, int row)
+{
+	static const char *schemes[] = {
+		"http://", "https://", "ftp://", "ftps://", "file://",
+		"gemini://", "gopher://", "git://", "ssh://", "mailto:",
+		"magnet:"
+	};
+	Line line;
+	Rune u;
+	char *url, *p, *prefixed;
+	int close, end, i, open, start;
+
+	if (!BETWEEN(row, 0, term.row - 1) ||
+	    !BETWEEN(col, 0, term.col - 1))
+		return NULL;
+	line = TLINE(row);
+	if (line[col].mode & ATTR_WDUMMY && col > 0)
+		col--;
+	if (line[col].link > 0 && line[col].link <= nhyperlinks)
+		return xstrdup(hyperlinks[line[col].link - 1]);
+
+	start = col;
+	while (start > 0 && line[start - 1].u >= 0x20 &&
+	       !wcschr(L" \t<>\"'`", line[start - 1].u))
+		start--;
+	end = col;
+	while (end + 1 < term.col && line[end + 1].u >= 0x20 &&
+	       !wcschr(L" \t<>\"'`", line[end + 1].u))
+		end++;
+
+	while (end >= start && wcschr(L".,;:!?", line[end].u))
+		end--;
+	for (i = 0; i < 3 && end >= start; i++) {
+		Rune left = i == 0 ? '(' : i == 1 ? '[' : '{';
+		Rune right = i == 0 ? ')' : i == 1 ? ']' : '}';
+
+		open = close = 0;
+		for (col = start; col <= end; col++) {
+			open += line[col].u == left;
+			close += line[col].u == right;
+		}
+		while (end >= start && line[end].u == right && close > open) {
+			end--;
+			close--;
+		}
+	}
+	if (end < start)
+		return NULL;
+
+	p = url = xmalloc((end - start + 1) * UTF_SIZ + 1);
+	for (i = start; i <= end; i++) {
+		if (line[i].mode & ATTR_WDUMMY)
+			continue;
+		u = line[i].u;
+		p += utf8encode(u, p);
+	}
+	*p = '\0';
+
+	for (i = 0; i < (int)LEN(schemes); i++)
+		if (!strncasecmp(url, schemes[i], strlen(schemes[i])))
+			return url;
+	if (!strncasecmp(url, "www.", 4)) {
+		prefixed = xmalloc(strlen(url) + sizeof("https://"));
+		strcpy(prefixed, "https://");
+		strcat(prefixed, url);
+		free(url);
+		return prefixed;
+	}
+
+	free(url);
+	return NULL;
 }
 
 void
@@ -737,20 +903,37 @@ execsh(char *cmd, char **args)
 void
 sigchld(int a)
 {
+	int olderrno = errno;
+
+	(void)a;
+	childpending = 1;
+	errno = olderrno;
+}
+
+void
+ttyreap(void)
+{
 	int stat;
 	pid_t p;
 
-	if ((p = waitpid(pid, &stat, WNOHANG)) < 0)
-		die("waiting for pid %hd failed: %s\n", pid, strerror(errno));
-
-	if (pid != p)
+	if (!childpending)
 		return;
+	childpending = 0;
 
-	if (WIFEXITED(stat) && WEXITSTATUS(stat))
-		die("child exited with status %d\n", WEXITSTATUS(stat));
-	else if (WIFSIGNALED(stat))
-		die("child terminated due to signal %d\n", WTERMSIG(stat));
-	_exit(0);
+	for (;;) {
+		p = waitpid(-1, &stat, WNOHANG);
+		if (p < 0 && errno == EINTR)
+			continue;
+		if (p <= 0)
+			break;
+		if (p != pid)
+			continue;
+		if (WIFEXITED(stat) && WEXITSTATUS(stat))
+			die("child exited with status %d\n", WEXITSTATUS(stat));
+		if (WIFSIGNALED(stat))
+			die("child terminated due to signal %d\n", WTERMSIG(stat));
+		exit(0);
+	}
 }
 
 void
@@ -781,6 +964,14 @@ int
 ttynew(const char *line, char *cmd, const char *out, char **args)
 {
 	int m, s;
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = sigchld;
+	sa.sa_flags = SA_NOCLDSTOP;
+	sigemptyset(&sa.sa_mask);
+	if (sigaction(SIGCHLD, &sa, NULL) < 0)
+		die("sigaction SIGCHLD: %s\n", strerror(errno));
 
 	if (out) {
 		term.mode |= MODE_PRINT;
@@ -833,7 +1024,6 @@ ttynew(const char *line, char *cmd, const char *out, char **args)
 #endif
 		close(s);
 		cmdfd = m;
-		signal(SIGCHLD, sigchld);
 		break;
 	}
 	return cmdfd;
@@ -929,7 +1119,7 @@ ttywriteraw(const char *s, size_t n)
 			 */
 			if ((r = write(cmdfd, s, (n < lim)? n : lim)) < 0)
 				goto write_error;
-			if (r < n) {
+			if (r < (ssize_t)n) {
 				/*
 				 * We weren't able to write out everything.
 				 * This means the buffer is getting full
@@ -978,8 +1168,8 @@ tattrset(int attr)
 {
 	int i, j;
 
-	for (i = 0; i < term.row-1; i++) {
-		for (j = 0; j < term.col-1; j++) {
+	for (i = 0; i < term.row; i++) {
+		for (j = 0; j < term.col; j++) {
 			if (term.line[i][j].mode & attr)
 				return 1;
 		}
@@ -993,6 +1183,9 @@ tsetdirt(int top, int bot)
 {
 	int i;
 
+	if (term.row <= 0)
+		return;
+
 	LIMIT(top, 0, term.row-1);
 	LIMIT(bot, 0, term.row-1);
 
@@ -1005,8 +1198,8 @@ tsetdirtattr(int attr)
 {
 	int i, j;
 
-	for (i = 0; i < term.row-1; i++) {
-		for (j = 0; j < term.col-1; j++) {
+	for (i = 0; i < term.row; i++) {
+		for (j = 0; j < term.col; j++) {
 			if (term.line[i][j].mode & attr) {
 				tsetdirt(i, i);
 				break;
@@ -1038,12 +1231,18 @@ tcursor(int mode)
 void
 treset(void)
 {
-	uint i;
+	int i;
+
+	if (!term.tabs || term.col < 1)
+		die("treset: terminal is not initialized\n");
+	tresethyperlinks();
 
 	term.c = (TCursor){{
 		.mode = ATTR_NULL,
 		.fg = defaultfg,
-		.bg = defaultbg
+		.bg = defaultbg,
+		.ucolor = UNDERLINE_DEFAULT,
+		.ustyle = 1
 	}, .x = 0, .y = 0, .state = CURSOR_DEFAULT};
 
 	memset(term.tabs, 0, term.col * sizeof(*term.tabs));
@@ -1052,6 +1251,9 @@ treset(void)
 	term.top = 0;
 	term.bot = term.row - 1;
 	term.mode = MODE_WRAP|MODE_UTF8;
+	term.histi = 0;
+	term.histn = 0;
+	term.scr = 0;
 	memset(term.trantbl, CS_USA, sizeof(term.trantbl));
 	term.charset = 0;
 
@@ -1066,7 +1268,12 @@ treset(void)
 void
 tnew(int col, int row)
 {
-	term = (Term){ .c = { .attr = { .fg = defaultfg, .bg = defaultbg } } };
+	term = (Term){ .c = { .attr = {
+		.fg = defaultfg,
+		.bg = defaultbg,
+		.ucolor = UNDERLINE_DEFAULT,
+		.ustyle = 1
+	} } };
 	tresize(col, row);
 	treset();
 }
@@ -1089,11 +1296,8 @@ kscrolldown(const Arg* a)
 
 	if (n < 0)
 		n = term.row + n;
-
-	if (n > term.scr)
-		n = term.scr;
-
-	if (term.scr > 0) {
+	LIMIT(n, 0, term.scr);
+	if (n > 0) {
 		term.scr -= n;
 		selscroll(0, -n);
 		tfulldirt();
@@ -1107,8 +1311,8 @@ kscrollup(const Arg* a)
 
 	if (n < 0)
 		n = term.row + n;
-
-	if (term.scr <= HISTSIZE-n) {
+	LIMIT(n, 0, term.histn - term.scr);
+	if (n > 0) {
 		term.scr += n;
 		selscroll(0, n);
 		tfulldirt();
@@ -1123,11 +1327,16 @@ tscrolldown(int orig, int n, int copyhist)
 
 	LIMIT(n, 0, term.bot-orig+1);
 
-	if (copyhist) {
-		term.histi = (term.histi - 1 + HISTSIZE) % HISTSIZE;
-		temp = term.hist[term.histi];
-		term.hist[term.histi] = term.line[term.bot];
-		term.line[term.bot] = temp;
+	if (copyhist && n > 0) {
+		for (i = 0; i < n; i++) {
+			term.histi = (term.histi + 1) % HISTSIZE;
+			temp = term.hist[term.histi];
+			term.hist[term.histi] = term.line[term.bot-n+1+i];
+			term.line[term.bot-n+1+i] = temp;
+		}
+		term.histn = MIN(term.histn + n, HISTSIZE);
+		if (term.scr > 0)
+			term.scr = MIN(term.scr + n, term.histn);
 	}
 
 	tsetdirt(orig, term.bot-n);
@@ -1151,15 +1360,18 @@ tscrollup(int orig, int n, int copyhist)
 
 	LIMIT(n, 0, term.bot-orig+1);
 
-	if (copyhist) {
-		term.histi = (term.histi + 1) % HISTSIZE;
-		temp = term.hist[term.histi];
-		term.hist[term.histi] = term.line[orig];
-		term.line[orig] = temp;
+	if (copyhist && n > 0) {
+		for (i = 0; i < n; i++) {
+			term.histi = (term.histi + 1) % HISTSIZE;
+			temp = term.hist[term.histi];
+			term.hist[term.histi] = term.line[orig+i];
+			term.line[orig+i] = temp;
+		}
+		term.histn = MIN(term.histn + n, HISTSIZE);
 	}
 
-	if (term.scr > 0 && term.scr < HISTSIZE)
-		term.scr = MIN(term.scr + n, HISTSIZE-1);
+	if (term.scr > 0)
+		term.scr = MIN(term.scr + n, term.histn);
 
 	tclearregion(0, orig, term.col-1, orig+n-1);
 	tsetdirt(orig+n, term.bot);
@@ -1177,7 +1389,7 @@ tscrollup(int orig, int n, int copyhist)
 void
 selscroll(int orig, int n)
 {
-	if (sel.ob.x == -1)
+	if (sel.ob.x == -1 || sel.alt != IS_SET(MODE_ALTSCREEN))
 		return;
 
 	if (BETWEEN(sel.nb.y, orig, term.bot) != BETWEEN(sel.ne.y, orig, term.bot)) {
@@ -1212,24 +1424,41 @@ csiparse(void)
 {
 	char *p = csiescseq.buf, *np;
 	long int v;
+	int i;
 
 	csiescseq.narg = 0;
+	memset(csiescseq.nsubarg, 0, sizeof(csiescseq.nsubarg));
 	if (*p == '?') {
 		csiescseq.priv = 1;
 		p++;
 	}
 
 	csiescseq.buf[csiescseq.len] = '\0';
-	while (p < csiescseq.buf+csiescseq.len) {
+	while (p < csiescseq.buf+csiescseq.len &&
+	       csiescseq.narg < ESC_ARG_SIZ) {
+		i = csiescseq.narg;
 		np = NULL;
 		v = strtol(p, &np, 10);
 		if (np == p)
 			v = 0;
-		if (v == LONG_MAX || v == LONG_MIN)
+		if (v > INT_MAX || v < INT_MIN)
 			v = -1;
-		csiescseq.arg[csiescseq.narg++] = v;
+		csiescseq.arg[i] = v;
 		p = np;
-		if (*p != ';' || csiescseq.narg == ESC_ARG_SIZ)
+
+		while (*p == ':' &&
+		       csiescseq.nsubarg[i] < CSI_SUBARG_SIZ) {
+			p++;
+			v = strtol(p, &np, 10);
+			if (np == p)
+				v = -1;
+			if (v > INT_MAX || v < INT_MIN)
+				v = -1;
+			csiescseq.subarg[i][csiescseq.nsubarg[i]++] = v;
+			p = np;
+		}
+		csiescseq.narg++;
+		if (*p != ';')
 			break;
 		p++;
 	}
@@ -1322,10 +1551,10 @@ tclearregion(int x1, int y1, int x2, int y2)
 			gp = &term.line[y][x];
 			if (selected(x, y))
 				selclear();
-			gp->fg = term.c.attr.fg;
-			gp->bg = term.c.attr.bg;
+			*gp = term.c.attr;
 			gp->mode = 0;
 			gp->u = ' ';
+			gp->link = 0;
 		}
 	}
 }
@@ -1384,6 +1613,9 @@ tdefcolor(const int *attr, int *npar, int l)
 	int32_t idx = -1;
 	uint r, g, b;
 
+	if (*npar + 1 >= l)
+		return -1;
+
 	switch (attr[*npar + 1]) {
 	case 2: /* direct color in RGB space */
 		if (*npar + 4 >= l) {
@@ -1428,6 +1660,37 @@ tdefcolor(const int *attr, int *npar, int l)
 	return idx;
 }
 
+int32_t
+tdefcolorcolon(int npar)
+{
+	int b, g, mode, off, r;
+	int *sub = csiescseq.subarg[npar];
+	int nsub = csiescseq.nsubarg[npar];
+
+	if (nsub < 1)
+		return -1;
+	mode = sub[0];
+	if (mode == 5) {
+		if (nsub < 2 || !BETWEEN(sub[1], 0, 255))
+			return -1;
+		return sub[1];
+	}
+	if (mode != 2)
+		return -1;
+
+	/* ISO-8613-6 has an optional color-space field after mode 2. */
+	off = nsub >= 5 ? 2 : 1;
+	if (nsub < off + 3)
+		return -1;
+	r = sub[off];
+	g = sub[off + 1];
+	b = sub[off + 2];
+	if (!BETWEEN(r, 0, 255) || !BETWEEN(g, 0, 255) ||
+	    !BETWEEN(b, 0, 255))
+		return -1;
+	return TRUECOLOR(r, g, b);
+}
+
 void
 tsetattr(const int *attr, int l)
 {
@@ -1445,9 +1708,12 @@ tsetattr(const int *attr, int l)
 				ATTR_BLINK      |
 				ATTR_REVERSE    |
 				ATTR_INVISIBLE  |
-				ATTR_STRUCK     );
+				ATTR_STRUCK     |
+				ATTR_OVERLINE   );
 			term.c.attr.fg = defaultfg;
 			term.c.attr.bg = defaultbg;
+			term.c.attr.ucolor = UNDERLINE_DEFAULT;
+			term.c.attr.ustyle = 1;
 			break;
 		case 1:
 			term.c.attr.mode |= ATTR_BOLD;
@@ -1459,7 +1725,19 @@ tsetattr(const int *attr, int l)
 			term.c.attr.mode |= ATTR_ITALIC;
 			break;
 		case 4:
-			term.c.attr.mode |= ATTR_UNDERLINE;
+			if (csiescseq.nsubarg[i] > 0) {
+				int style = csiescseq.subarg[i][0];
+
+				if (style == 0) {
+					term.c.attr.mode &= ~ATTR_UNDERLINE;
+				} else if (BETWEEN(style, 1, 5)) {
+					term.c.attr.mode |= ATTR_UNDERLINE;
+					term.c.attr.ustyle = style;
+				}
+			} else {
+				term.c.attr.mode |= ATTR_UNDERLINE;
+				term.c.attr.ustyle = 1;
+			}
 			break;
 		case 5: /* slow blink */
 			/* FALLTHROUGH */
@@ -1475,6 +1753,10 @@ tsetattr(const int *attr, int l)
 		case 9:
 			term.c.attr.mode |= ATTR_STRUCK;
 			break;
+		case 21:
+			term.c.attr.mode |= ATTR_UNDERLINE;
+			term.c.attr.ustyle = 2;
+			break;
 		case 22:
 			term.c.attr.mode &= ~(ATTR_BOLD | ATTR_FAINT);
 			break;
@@ -1483,6 +1765,7 @@ tsetattr(const int *attr, int l)
 			break;
 		case 24:
 			term.c.attr.mode &= ~ATTR_UNDERLINE;
+			term.c.attr.ustyle = 1;
 			break;
 		case 25:
 			term.c.attr.mode &= ~ATTR_BLINK;
@@ -1496,19 +1779,35 @@ tsetattr(const int *attr, int l)
 		case 29:
 			term.c.attr.mode &= ~ATTR_STRUCK;
 			break;
+		case 53:
+			term.c.attr.mode |= ATTR_OVERLINE;
+			break;
+		case 55:
+			term.c.attr.mode &= ~ATTR_OVERLINE;
+			break;
 		case 38:
-			if ((idx = tdefcolor(attr, &i, l)) >= 0)
+			if ((idx = csiescseq.nsubarg[i] ?
+			    tdefcolorcolon(i) : tdefcolor(attr, &i, l)) >= 0)
 				term.c.attr.fg = idx;
 			break;
 		case 39:
 			term.c.attr.fg = defaultfg;
 			break;
 		case 48:
-			if ((idx = tdefcolor(attr, &i, l)) >= 0)
+			if ((idx = csiescseq.nsubarg[i] ?
+			    tdefcolorcolon(i) : tdefcolor(attr, &i, l)) >= 0)
 				term.c.attr.bg = idx;
 			break;
 		case 49:
 			term.c.attr.bg = defaultbg;
+			break;
+		case 58:
+			if ((idx = csiescseq.nsubarg[i] ?
+			    tdefcolorcolon(i) : tdefcolor(attr, &i, l)) >= 0)
+				term.c.attr.ucolor = idx;
+			break;
+		case 59:
+			term.c.attr.ucolor = UNDERLINE_DEFAULT;
 			break;
 		default:
 			if (BETWEEN(attr[i], 30, 37)) {
@@ -1606,8 +1905,11 @@ tsetmode(int priv, int set, const int *args, int narg)
 			case 1006: /* 1006: extended reporting mode */
 				xsetmode(set, MODE_MOUSESGR);
 				break;
-			case 1034:
+			case 1034: /* 1034: enable 8-bit mode for keyboard input */
 				xsetmode(set, MODE_8BIT);
+				break;
+			case 2026: /* synchronized output */
+				tsync(set);
 				break;
 			case 1049: /* swap screen & set/restore cursor as xterm */
 				if (!allowaltscreen)
@@ -1726,7 +2028,7 @@ csihandle(void)
 			ttywrite(vtiden, strlen(vtiden), 0);
 		break;
 	case 'b': /* REP -- if last char is printable print it <n> more times */
-		DEFAULT(csiescseq.arg[0], 1);
+		LIMIT(csiescseq.arg[0], 1, 65535);
 		if (term.lastc)
 			while (csiescseq.arg[0]-- > 0)
 				tputc(term.lastc);
@@ -1785,7 +2087,7 @@ csihandle(void)
 			}
 			break;
 		case 1: /* above */
-			if (term.c.y > 1)
+			if (term.c.y > 0)
 				tclearregion(0, 0, term.col-1, term.c.y-1);
 			tclearregion(0, term.c.y, term.c.x, term.c.y);
 			break;
@@ -1811,6 +2113,8 @@ csihandle(void)
 		}
 		break;
 	case 'S': /* SU -- Scroll <n> line up */
+		if (csiescseq.priv)
+			break;
 		DEFAULT(csiescseq.arg[0], 1);
 		tscrollup(term.top, csiescseq.arg[0], 0);
 		break;
@@ -1880,6 +2184,8 @@ csihandle(void)
 		tcursor(CURSOR_SAVE);
 		break;
 	case 'u': /* DECRC -- Restore cursor position (ANSI.SYS) */
+		if (csiescseq.priv)
+			goto unknown;
 		tcursor(CURSOR_LOAD);
 		break;
 	case ' ':
@@ -1941,7 +2247,7 @@ osc_color_response(int num, int index, int is_osc4)
 
 	n = snprintf(buf, sizeof buf, "\033]%s%d;rgb:%02x%02x/%02x%02x/%02x%02x\007",
 	             is_osc4 ? "4;" : "", num, r, r, g, g, b, b);
-	if (n < 0 || n >= sizeof(buf)) {
+	if (n < 0 || (size_t)n >= sizeof(buf)) {
 		fprintf(stderr, "error: %s while printing %s response\n",
 		        n < 0 ? "snprintf failed" : "truncation occurred",
 		        is_osc4 ? "osc4" : "osc");
@@ -1982,8 +2288,13 @@ strhandle(void)
 			if (narg > 1)
 				xsettitle(strescseq.args[1]);
 			return;
-		case 52:
-			if (narg > 2 && allowwindowops) {
+		case 8: /* OSC 8 hyperlink */
+			if (narg >= 3)
+				tsethyperlink(strescseq.args[2]);
+			return;
+		case 52: /* write selection data; queries remain disabled */
+			if (narg > 2 && allowosc52 &&
+			    strcmp(strescseq.args[2], "?")) {
 				dec = base64dec(strescseq.args[2]);
 				if (dec) {
 					xsetsel(dec);
@@ -1993,13 +2304,13 @@ strhandle(void)
 				}
 			}
 			return;
-		case 10:
-		case 11:
-		case 12:
+		case 10: /* dynamic text foreground */
+		case 11: /* dynamic text background */
+		case 12: /* dynamic cursor color */
 			if (narg < 2)
 				break;
 			p = strescseq.args[1];
-			if ((j = par - 10) < 0 || j >= LEN(osc_table))
+			if ((j = par - 10) < 0 || j >= (int)LEN(osc_table))
 				break; /* shouldn't be possible */
 
 			if (!strcmp(p, "?")) {
@@ -2022,8 +2333,11 @@ strhandle(void)
 			if (p && !strcmp(p, "?")) {
 				osc_color_response(j, 0, 1);
 			} else if (xsetcolorname(j, p)) {
-				if (par == 104 && narg <= 1)
+				if (par == 104 && narg <= 1) {
+					xloadcols();
+					tfulldirt();
 					return; /* color reset without parameter */
+				}
 				fprintf(stderr, "erresc: invalid color j=%d, p=%s\n",
 				        j, p ? p : "(null)");
 			} else {
@@ -2034,12 +2348,29 @@ strhandle(void)
 				tfulldirt();
 			}
 			return;
+		case 110: /* reset dynamic text foreground */
+		case 111: /* reset dynamic text background */
+		case 112: /* reset dynamic cursor color */
+			if (narg != 1)
+				break;
+			j = par - 110;
+			if (xsetcolorname(osc_table[j].idx, NULL))
+				fprintf(stderr, "erresc: %s color not found\n",
+				        osc_table[j].str);
+			else
+				tfulldirt();
+			return;
 		}
 		break;
 	case 'k': /* old title set compatibility */
 		xsettitle(strescseq.args[0]);
 		return;
 	case 'P': /* DCS -- Device Control String */
+		if (narg == 1 && !strcmp(strescseq.args[0], "=1s"))
+			tsync(1);
+		else if (narg == 1 && !strcmp(strescseq.args[0], "=2s"))
+			tsync(0);
+		return;
 	case '_': /* APC -- Application Program Command */
 	case '^': /* PM -- Privacy Message */
 		return;
@@ -2060,6 +2391,20 @@ strparse(void)
 
 	if (*p == '\0')
 		return;
+	/* OSC 8 URIs may contain semicolons; split only its two headers. */
+	if (strescseq.type == ']' && p[0] == '8' && p[1] == ';') {
+		strescseq.args[strescseq.narg++] = p;
+		p[1] = '\0';
+		p += 2;
+		strescseq.args[strescseq.narg++] = p;
+		while (*p && *p != ';')
+			p++;
+		if (!*p)
+			return;
+		*p++ = '\0';
+		strescseq.args[strescseq.narg++] = p;
+		return;
+	}
 
 	while (strescseq.narg < STR_ARG_SIZ) {
 		strescseq.args[strescseq.narg++] = p;
@@ -2078,7 +2423,7 @@ externalpipe(const Arg *arg)
 	char buf[UTF_SIZ];
 	void (*oldsigpipe)(int);
 	Glyph *bp, *end;
-	int lastpos, n, newline;
+	int failed = 0, lastpos, n, wrapped = 0;
 
 	if (pipe(to) == -1)
 		return;
@@ -2092,34 +2437,36 @@ externalpipe(const Arg *arg)
 		dup2(to[0], STDIN_FILENO);
 		close(to[0]);
 		close(to[1]);
+		close(cmdfd);
+		setsid();
 		execvp(((char **)arg->v)[0], (char **)arg->v);
 		fprintf(stderr, "st: execvp %s\n", ((char **)arg->v)[0]);
 		perror("failed");
-		exit(0);
+		_exit(127);
 	}
 
 	close(to[0]);
 	/* ignore sigpipe for now, in case child exists early */
 	oldsigpipe = signal(SIGPIPE, SIG_IGN);
-	newline = 0;
-	for (n = 0; n <= HISTSIZE + 2; n++) {
-		bp = TLINE_HIST(n);
-		lastpos = MIN(tlinehistlen(n) + 1, term.col) - 1;
-		if (lastpos < 0)
-			break;
-		if (lastpos == 0)
-			continue;
-		end = &bp[lastpos + 1];
-		for (; bp < end; ++bp)
-			if (xwrite(to[1], buf, utf8encode(bp->u, buf)) < 0)
+	for (n = 0; n < term.histn + term.row; n++) {
+		bp = n < term.histn ? HLINE(n) : term.line[n - term.histn];
+		lastpos = linelen(bp);
+		wrapped = lastpos > 0 && bp[lastpos - 1].mode & ATTR_WRAP;
+		end = bp + lastpos;
+		for (; bp < end; ++bp) {
+			if (bp->mode & ATTR_WDUMMY)
+				continue;
+			if (xwrite(to[1], buf, utf8encode(bp->u, buf)) < 0) {
+				failed = 1;
 				break;
-		if ((newline = TLINE_HIST(n)[lastpos].mode & ATTR_WRAP))
-			continue;
-		if (xwrite(to[1], "\n", 1) < 0)
+			}
+		}
+		if (failed)
 			break;
-		newline = 0;
+		if (!wrapped && xwrite(to[1], "\n", 1) < 0)
+			break;
 	}
-	if (newline)
+	if (!failed && wrapped)
 		(void)xwrite(to[1], "\n", 1);
 	close(to[1]);
 	/* restore */
@@ -2165,6 +2512,7 @@ strreset(void)
 void
 sendbreak(const Arg *arg)
 {
+	(void)arg;
 	if (tcsendbreak(cmdfd, 0))
 		perror("Error sending break");
 }
@@ -2182,18 +2530,21 @@ tprinter(char *s, size_t len)
 void
 toggleprinter(const Arg *arg)
 {
+	(void)arg;
 	term.mode ^= MODE_PRINT;
 }
 
 void
 printscreen(const Arg *arg)
 {
+	(void)arg;
 	tdump();
 }
 
 void
 printsel(const Arg *arg)
 {
+	(void)arg;
 	tdumpsel();
 }
 
@@ -2213,13 +2564,14 @@ tdumpline(int n)
 {
 	char buf[UTF_SIZ];
 	const Glyph *bp, *end;
+	int len;
 
 	bp = &term.line[n][0];
-	end = &bp[MIN(tlinelen(n), term.col) - 1];
-	if (bp != end || bp->u != ' ') {
-		for ( ; bp <= end; ++bp)
+	len = linelen(term.line[n]);
+	end = bp + len;
+	for ( ; bp < end; ++bp)
+		if (!(bp->mode & ATTR_WDUMMY))
 			tprinter(buf, utf8encode(bp->u, buf));
-	}
 	tprinter("\n", 1);
 }
 
@@ -2235,7 +2587,7 @@ tdump(void)
 void
 tputtab(int n)
 {
-	uint x = term.c.x;
+	int x = term.c.x;
 
 	if (n > 0) {
 		while (x < term.col && n--)
@@ -2466,6 +2818,8 @@ eschandle(uchar ascii)
 		treset();
 		resettitle();
 		xloadcols();
+		xsetmode(0, MODE_HIDE);
+		xsetmode(0, MODE_BRCKTPASTE);
 		break;
 	case '=': /* DECPAM -- Application keypad */
 		xsetmode(1, MODE_APPKEYPAD);
@@ -2558,6 +2912,9 @@ check_control_code:
 	 * they must not cause conflicts with sequences.
 	 */
 	if (control) {
+		/* C1 bytes are data when the terminal is decoding UTF-8. */
+		if (IS_SET(MODE_UTF8) && ISCONTROLC1(u))
+			return;
 		tcontrolcode(u);
 		/*
 		 * control codes are not shown ever
@@ -2604,11 +2961,16 @@ check_control_code:
 		gp = &term.line[term.c.y][term.c.x];
 	}
 
-	if (IS_SET(MODE_INSERT) && term.c.x+width < term.col)
+	if (IS_SET(MODE_INSERT) && term.c.x+width < term.col) {
 		memmove(gp+width, gp, (term.col - term.c.x - width) * sizeof(Glyph));
+		gp->mode &= ~ATTR_WIDE;
+	}
 
 	if (term.c.x+width > term.col) {
-		tnewline(1);
+		if (IS_SET(MODE_WRAP))
+			tnewline(1);
+		else
+			tmoveto(term.col - width, term.c.y);
 		gp = &term.line[term.c.y][term.c.x];
 	}
 
@@ -2671,6 +3033,7 @@ tresize(int col, int row)
 	int i, j;
 	int tmp;
 	int minrow, mincol;
+	int shift;
 	int *bp;
 	TCursor c;
 
@@ -2692,7 +3055,10 @@ tresize(int col, int row)
 	 * tscrollup would work here, but we can optimize to
 	 * memmove because we're freeing the earlier lines
 	 */
-	for (i = 0; i <= term.c.y - row; i++) {
+	shift = MAX(term.c.y - row + 1, 0);
+	if (shift > 0 && (!term.line || !term.alt))
+		die("tresize: terminal rows are not initialized\n");
+	for (i = 0; i < shift; i++) {
 		free(term.line[i]);
 		free(term.alt[i]);
 	}
@@ -2820,4 +3186,3 @@ redraw(void)
 	tfulldirt();
 	draw();
 }
-

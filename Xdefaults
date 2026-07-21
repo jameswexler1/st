@@ -1,6 +1,10 @@
 !! Transparency (0-1):
 st.alpha: 0.92
 st.alphaOffset: 0.3
+st.copyOnSelect: 1
+st.allowOsc52: 1
+st.syncTimeout: 200
+st.hyperlinkStyle: 4
 
 !! Set a default font and font size as below:
 st.font: Monospace-11;

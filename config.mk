@@ -1,5 +1,5 @@
 # st version
-VERSION = 0.8.5
+VERSION = 0.9.3-modern
 
 # Customize below to fit your system
 

@@ -1,89 +1,90 @@
-# Luke's build of st - the simple (suckless) terminal
+# Modern st build
 
-The [suckless terminal (st)](https://st.suckless.org/) with some additional
-features that make it literally the best terminal emulator ever:
+This is a deliberately small, personal build of [st](https://st.suckless.org/).
+It keeps the existing Gruvbox/alpha, HarfBuzz ligature, boxdraw, emoji fallback,
+Xresources, and dmenu helper setup, while bringing the terminal core up to the
+st 0.9.3 era plus relevant post-release fixes.
 
-## Unique features (using dmenu)
+## What is modernized
 
-+ **follow urls** by pressing `alt-l`
-+ **copy urls** in the same way with `alt-y`
-+ **copy the output of commands** with `alt-o`
+- Mouse selection owns PRIMARY and, by default, also copies to CLIPBOARD.
+- Selection reverses the active Xresources foreground/background, so it follows
+  pywal automatically. Dragging beyond the window edge scrolls the buffer.
+- Ctrl-click opens the URL under the pointer with `xdg-open`. OSC 8 hyperlinks
+  work too and receive a subtle dotted underline.
+- Scrollback contains 5000 real lines, never blank preallocated history. Full
+  history sent to the dmenu helpers is emitted in chronological order.
+- Shift-Home/End and Alt-P complement the original shortcuts without replacing
+  the existing Alt-based controls.
+- OSC 52 clipboard writes work for remote shells and tmux without enabling the
+  broader `allowwindowops` switch. Clipboard reads remain disabled.
+- Synchronized output (DEC mode 2026 and BSU/ESU) avoids half-drawn application
+  frames, with a timeout so a broken application cannot freeze rendering.
+- Colored single, double, curly, dotted, and dashed underlines are supported,
+  including colon-form SGR colors used by current editors.
+- Bracketed paste capabilities, current color reset behavior, UTF-8 C1
+  handling, safer child reaping, and recent upstream parser/rendering fixes are
+  included.
+- The URL and command-output helper scripts handle cancellation and quoting
+  more safely.
 
-## Bindings for
+The resize behavior remains this build's established non-reflowing model. That
+keeps full-screen applications and mouse coordinates predictable and avoids
+replacing the heavily customized history/resize core with a large reflow patch.
 
-+ **scrollback** with `alt-↑/↓` or `alt-pageup/down` or `shift` while scrolling the
-  mouse.
-+ OR **vim-bindings**: scroll up/down in history with `alt-k` and `alt-j`.
-  Faster with `alt-u`/`alt-d`.
-+ **zoom/change font size**: same bindings as above, but holding down shift as
-  well. `alt-home` returns to default
-+ **copy text** with `alt-c`, **paste** is `alt-v` or `shift-insert`
+## Shortcuts
 
-## Pretty stuff
+| Action | Shortcut |
+| --- | --- |
+| Select / word / line | drag / double-click / triple-click |
+| Rectangular selection | Alt-drag |
+| Copy selection | automatic or Alt-C |
+| Paste CLIPBOARD | Alt-V or Shift-Insert |
+| Paste PRIMARY | middle-click or Alt-P |
+| Open URL under pointer | Ctrl-click |
+| Choose URL to open / copy | Alt-L / Alt-Y |
+| Choose command output to copy | Alt-O |
+| Scroll | wheel, Shift-PageUp/Down, Alt-arrows, Alt-J/K/U/D |
+| Oldest / live line | Shift-Home / Shift-End |
+| Zoom | Alt-Shift-K/J; reset with Alt-Shift-0 or Alt-Shift-Home |
+| Adjust opacity | Alt-A / Alt-S |
 
-+ Compatibility with `Xresources` and `pywal` for dynamic colors.
-+ Default [gruvbox](https://github.com/morhetz/gruvbox) colors otherwise.
-+ Transparency/alpha, which is also adjustable from your `Xresources`.
-+ Default font is system "mono" at 14pt, meaning the font will match your
-  system font.
+## Build locally
 
-## Other st patches
+Required development libraries are Xlib, Xft, Xrender, fontconfig, FreeType,
+HarfBuzz, and util/pty support. Build without installing anything:
 
-+ Boxdraw
-+ Ligatures
-+ font2
-+ updated to latest version 0.8.5
-
-## Installation for newbs
-
-You should have xlib header files and libharfbuzz build files installed.
-
-```
-git clone https://github.com/LukeSmithxyz/st
-cd st
-sudo make install
-```
-
-Obviously, `make` is required to build. `fontconfig` is required for the
-default build, since it asks `fontconfig` for your system monospace font. It
-might be obvious, but `libX11` and `libXft` are required as well. Chances are,
-you have all of this installed already.
-
-On OpenBSD, be sure to edit `config.mk` first and remove `-lrt` from the
-`$LIBS` before compiling.
-
-Be sure to have a composite manager (`xcompmgr`, `picom`, etc.) running if you
-want transparency.
-
-## How to configure dynamically with Xresources
-
-For many key variables, this build of `st` will look for X settings set in
-either `~/.Xdefaults` or `~/.Xresources`. You must run `xrdb` on one of these
-files to load the settings.
-
-For example, you can define your desired fonts, transparency or colors:
-
-```
-*.font:	Liberation Mono:pixelsize=12:antialias=true:autohint=true;
-*.alpha: 0.9
-*.color0: #111
-...
+```sh
+make
+./st -v
 ```
 
-The `alpha` value (for transparency) goes from `0` (transparent) to `1`
-(opaque). There is an example `Xdefaults` file in this respository.
+The resulting binary is `./st`. Installation is intentionally left to the
+owner of the build. If `TERM=st-256color` is not already known on a target
+machine, its terminfo entry can be compiled for that user with:
 
-### Colors
+```sh
+tic -sx -o "$HOME/.terminfo" st.info
+```
 
-To be clear about the color settings:
+The optional Alt-L/Y/O helpers additionally use `dmenu` and `xclip`;
+Ctrl-click uses `xdg-open`.
 
-- This build will use gruvbox colors by default and as a fallback.
-- If there are Xresources colors defined, those will take priority.
-- But if `wal` has run in your session, its colors will take priority.
+## Xresources
 
-Note that when you run `wal`, it will negate the transparency of existing windows, but new windows will continue with the previously defined transparency.
+The original palette, font, transparency, and latency resources remain. New
+settings are:
 
-## Contact
+```text
+st.copyOnSelect: 1
+st.allowOsc52:   1
+st.syncTimeout:  200
+st.hyperlinkStyle: 4
+```
 
-- Luke Smith <luke@lukesmith.xyz>
-- [https://lukesmith.xyz](https://lukesmith.xyz)
+Selection uses the configured `foreground` as its background and `background`
+as its text color; pywal therefore controls it without extra resources. Set
+`copyOnSelect` to `0` to keep mouse selections PRIMARY-only. Set
+`allowOsc52` to `0` if terminal applications should never write CLIPBOARD.
+`syncTimeout` is in milliseconds. `hyperlinkStyle` accepts `0` for no visible
+decoration or `1` through `5` for single, double, curly, dotted, or dashed.

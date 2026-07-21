@@ -6,6 +6,8 @@ include config.mk
 
 SRC = st.c x.c boxdraw.c hb.c
 OBJ = $(SRC:.c=.o)
+DISTFILES = LICENSE Makefile README.md Xdefaults config.mk config.h st.info \
+	st.1 arg.h st.h win.h hb.h boxdraw_data.h st-copyout st-urlhandler $(SRC)
 
 all: options st
 
@@ -33,9 +35,7 @@ clean:
 
 dist: clean
 	mkdir -p st-$(VERSION)
-	cp -R FAQ LEGACY TODO LICENSE Makefile README config.mk\
-		config.h st.info st.1 arg.h st.h win.h $(SRC)\
-		st-$(VERSION)
+	cp -R $(DISTFILES) st-$(VERSION)
 	tar -cf - st-$(VERSION) | gzip > st-$(VERSION).tar.gz
 	rm -rf st-$(VERSION)
 

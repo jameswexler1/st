@@ -13,13 +13,17 @@
 #define LIMIT(x, a, b)		(x) = (x) < (a) ? (a) : (x) > (b) ? (b) : (x)
 #define ATTRCMP(a, b)		(((a).mode & (~ATTR_WRAP) & (~ATTR_LIGA)) != ((b).mode & (~ATTR_WRAP) & (~ATTR_LIGA)) || \
 				(a).fg != (b).fg || \
-				(a).bg != (b).bg)
+				(a).bg != (b).bg || \
+				(a).ucolor != (b).ucolor || \
+				(a).ustyle != (b).ustyle || \
+				(a).link != (b).link)
 #define TIMEDIFF(t1, t2)	((t1.tv_sec-t2.tv_sec)*1000 + \
 				(t1.tv_nsec-t2.tv_nsec)/1E6)
 #define MODBIT(x, set, bit)	((set) ? ((x) |= (bit)) : ((x) &= ~(bit)))
 
 #define TRUECOLOR(r,g,b)	(1 << 24 | (r) << 16 | (g) << 8 | (b))
 #define IS_TRUECOL(x)		(1 << 24 & (x))
+#define UNDERLINE_DEFAULT	UINT32_MAX
 
 enum glyph_attribute {
 	ATTR_NULL       = 0,
@@ -36,6 +40,7 @@ enum glyph_attribute {
 	ATTR_WDUMMY     = 1 << 10,
 	ATTR_BOXDRAW    = 1 << 11,
 	ATTR_LIGA       = 1 << 12,
+	ATTR_OVERLINE   = 1 << 13,
 	ATTR_BOLD_FAINT = ATTR_BOLD | ATTR_FAINT,
 };
 
@@ -65,9 +70,12 @@ typedef uint_least32_t Rune;
 #define Glyph Glyph_
 typedef struct {
 	Rune u;           /* character code */
-	ushort mode;      /* attribute flags */
 	uint32_t fg;      /* foreground  */
 	uint32_t bg;      /* background  */
+	uint32_t ucolor;  /* underline color or UNDERLINE_DEFAULT */
+	uint32_t link;    /* OSC 8 hyperlink id, 0 when absent */
+	ushort mode;      /* attribute flags */
+	uchar ustyle;     /* 1: single, 2: double, 3: curly, 4: dotted, 5: dashed */
 } Glyph;
 
 typedef Glyph *Line;
@@ -80,7 +88,7 @@ typedef union {
 	const char *s;
 } Arg;
 
-void die(const char *, ...);
+void die(const char *, ...) __attribute__((format(printf, 1, 2), noreturn));
 void redraw(void);
 void tfulldirt(void);
 void draw(void);
@@ -99,10 +107,13 @@ void tnew(int, int);
 void tresize(int, int);
 void tsetdirtattr(int);
 void ttyhangup(void);
+void ttyreap(void);
 int ttynew(const char *, char *, const char *, char **);
 size_t ttyread(void);
 void ttyresize(int, int);
 void ttywrite(const char *, size_t, int);
+
+int tinsync(unsigned int);
 
 void resettitle(void);
 
@@ -112,11 +123,12 @@ void selstart(int, int, int);
 void selextend(int, int, int, int);
 int selected(int, int);
 char *getsel(void);
+char *geturl(int, int);
 
 size_t utf8encode(Rune, char *);
 
-void *xmalloc(size_t);
-void *xrealloc(void *, size_t);
+void *xmalloc(size_t) __attribute__((malloc, returns_nonnull));
+void *xrealloc(void *, size_t) __attribute__((returns_nonnull));
 char *xstrdup(const char *);
 
 int isboxdraw(Rune);
@@ -135,6 +147,7 @@ extern char *vtiden;
 extern wchar_t *worddelimiters;
 extern int allowaltscreen;
 extern int allowwindowops;
+extern int allowosc52;
 extern char *termname;
 extern unsigned int tabspaces;
 extern unsigned int defaultfg;
@@ -143,4 +156,3 @@ extern float alpha;
 extern float alphaUnfocus;
 extern const int boxdraw, boxdraw_bold, boxdraw_braille;
 extern unsigned int defaultcs;
-

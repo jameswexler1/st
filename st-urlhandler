@@ -1,19 +1,40 @@
 #!/bin/sh
 
-urlregex="(((http|https|gopher|gemini|ftp|ftps|git)://|www\\.)[a-zA-Z0-9.]*[:;a-zA-Z0-9./+@$&%?$\#=_~-]*)|((magnet:\\?xt=urn:btih:)[a-zA-Z0-9]*)"
+usage() {
+	printf 'usage: %s -o|-c\n  -o  choose and open a URL\n  -c  choose and copy a URL\n' "$0"
+}
 
-urls="$(sed 's/.*│//g' | tr -d '\n' | # First remove linebreaks and mutt sidebars:
-	grep -aEo "$urlregex" | # grep only urls as defined above.
-	uniq | # Ignore neighboring duplicates.
-	sed "s/\(\.\|,\|;\|\!\\|\?\)$//;
-	s/^www./http:\/\/www\./")" # xdg-open will not detect url without http
+action=
+while getopts "hoc" option; do
+	case "$option" in
+	h) usage; exit 0 ;;
+	o) action=open ;;
+	c) action=copy ;;
+	*) usage >&2; exit 2 ;;
+	esac
+done
 
-[ -z "$urls" ] && exit 1
+urlregex="(magnet:\\?xt=urn:btih:[[:alnum:]]+|((https?|gopher|gemini|ftp|ftps|git|ssh)://|www\\.)[^[:space:]<>\"']+)"
+urls=$(sed 's/.*│//g' |
+	grep -aEo "$urlregex" |
+	sed -E 's/[.,;!?]+$//; s/^www\./https:\/\/www./' |
+	awk '!seen[$0]++')
 
-while getopts "hoc" o; do case "${o}" in
-	h) printf "Optional arguments for custom use:\\n  -c: copy\\n  -o: xdg-open\\n  -h: Show this message\\n" && exit 1 ;;
-	o) chosen="$(echo "$urls" | dmenu -i -p 'Follow which url?' -l 10)"
-	setsid xdg-open "$chosen" >/dev/null 2>&1 & ;;
-	c) echo "$urls" | dmenu -i -p 'Copy which url?' -l 10 | tr -d '\n' | xclip -selection clipboard ;;
-	*) printf "Invalid option: -%s\\n" "$OPTARG" && exit 1 ;;
-esac done
+[ -n "$urls" ] || exit 1
+
+case "$action" in
+open)
+	chosen=$(printf '%s\n' "$urls" | dmenu -i -p 'Follow which URL?' -l 10) || exit 0
+	[ -n "$chosen" ] || exit 0
+	setsid xdg-open "$chosen" >/dev/null 2>&1 &
+	;;
+copy)
+	chosen=$(printf '%s\n' "$urls" | dmenu -i -p 'Copy which URL?' -l 10) || exit 0
+	[ -n "$chosen" ] || exit 0
+	printf '%s' "$chosen" | xclip -selection clipboard
+	;;
+*)
+	usage >&2
+	exit 2
+	;;
+esac

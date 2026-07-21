@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
+#include <string.h>
 #include <X11/Xft/Xft.h>
 #include <X11/cursorfont.h>
 #include <hb.h>
@@ -33,7 +34,7 @@ static int hbfontslen = 0;
 static HbFontMatch *hbfontcache = NULL;
 
 void
-hbunloadfonts()
+hbunloadfonts(void)
 {
 	for (int i = 0; i < hbfontslen; i++) {
 		hb_font_destroy(hbfontcache[i].font);
@@ -56,7 +57,7 @@ hbfindfont(XftFont *match)
 	}
 
 	/* Font not found in cache, caching it now. */
-	hbfontcache = realloc(hbfontcache, sizeof(HbFontMatch) * (hbfontslen + 1));
+	hbfontcache = xrealloc(hbfontcache, sizeof(HbFontMatch) * (hbfontslen + 1));
 	FT_Face face = XftLockFace(match);
 	hb_font_t *font = hb_ft_font_create(face, NULL);
 	if (font == NULL)
@@ -73,21 +74,24 @@ void
 hbtransform(XftGlyphFontSpec *specs, const Glyph *glyphs, size_t len, int x, int y)
 {
 	int start = 0, length = 1, gstart = 0;
-	hb_codepoint_t *codepoints = calloc((unsigned int)len, sizeof(hb_codepoint_t));
+	int specidx;
+	size_t i, idx;
+	hb_codepoint_t *codepoints = xmalloc(len * sizeof(hb_codepoint_t));
 
-	for (int idx = 1, specidx = 1; idx < len; idx++) {
+	memset(codepoints, 0, len * sizeof(hb_codepoint_t));
+	for (idx = 1, specidx = 1; idx < len; idx++) {
 		if (glyphs[idx].mode & ATTR_WDUMMY) {
 			length += 1;
 			continue;
 		}
 
-		if (specs[specidx].font != specs[start].font || ATTRCMP(glyphs[gstart], glyphs[idx]) || selected(x + idx, y) != selected(x + gstart, y)) {
+		if (specs[specidx].font != specs[start].font || ATTRCMP(glyphs[gstart], glyphs[idx]) || selected(x + (int)idx, y) != selected(x + gstart, y)) {
 			hbtransformsegment(specs[start].font, glyphs, codepoints, gstart, length);
 
 			/* Reset the sequence. */
 			length = 1;
 			start = specidx;
-			gstart = idx;
+			gstart = (int)idx;
 		} else {
 			length += 1;
 		}
@@ -99,7 +103,7 @@ hbtransform(XftGlyphFontSpec *specs, const Glyph *glyphs, size_t len, int x, int
 	hbtransformsegment(specs[start].font, glyphs, codepoints, gstart, length);
 
 	/* Apply the transformation to glyph specs. */
-	for (int i = 0, specidx = 0; i < len; i++) {
+	for (i = 0, specidx = 0; i < len; i++) {
 		if (glyphs[i].mode & ATTR_WDUMMY)
 			continue;
 		if (glyphs[i].mode & ATTR_BOXDRAW) {

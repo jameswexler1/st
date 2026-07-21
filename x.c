@@ -51,7 +51,9 @@ typedef struct {
 enum resource_type {
 	STRING = 0,
 	INTEGER = 1,
-	FLOAT = 2
+	FLOAT = 2,
+	DOUBLE = 3,
+	UNSIGNED = 4
 };
 
 typedef struct {
@@ -131,6 +133,8 @@ typedef struct {
 	char *primary, *clipboard;
 	struct timespec tclick1;
 	struct timespec tclick2;
+	int incr;
+	int incrpaste;
 } XSelection;
 
 /* Font structure */
@@ -172,6 +176,7 @@ static void cresize(int, int);
 static void xresize(int, int);
 static void xhints(void);
 static int xloadcolor(int, const char *, Color *);
+static void xloadalpha(void);
 static int xloadfont(Font *, FcPattern *);
 static int xloadsparefont(FcPattern *, int);
 static void xloadsparefonts(void);
@@ -203,6 +208,7 @@ static void selrequest(XEvent *);
 static void setsel(char *, Time);
 static void mousesel(XEvent *, int);
 static void mousereport(XEvent *);
+static int openurlat(XEvent *);
 static char *kmap(KeySym, uint);
 static int match(uint, uint);
 
@@ -221,11 +227,7 @@ static void (*handler[LASTEvent])(XEvent *) = {
 	[MotionNotify] = bmotion,
 	[ButtonPress] = bpress,
 	[ButtonRelease] = brelease,
-/*
- * Uncomment if you want the selection to disappear when you select something
- * different in another window.
- */
-/*	[SelectionClear] = selclear_, */
+	[SelectionClear] = selclear_,
 	[SelectionNotify] = selnotify,
 /*
  * PropertyNotify is only turned on when there is some INCR transfer happening
@@ -277,11 +279,13 @@ static int focused = 0;
 
 static int oldbutton = 3; /* button event on startup: 3 = release */
 static uint buttons; /* bit field of pressed buttons */
+static int urlclicked;
 
 void
 clipcopy(const Arg *dummy)
 {
 	Atom clipboard;
+	(void)dummy;
 
 	free(xsel.clipboard);
 	xsel.clipboard = NULL;
@@ -290,6 +294,10 @@ clipcopy(const Arg *dummy)
 		xsel.clipboard = xstrdup(xsel.primary);
 		clipboard = XInternAtom(xw.dpy, "CLIPBOARD", 0);
 		XSetSelectionOwner(xw.dpy, clipboard, xw.win, CurrentTime);
+		if (XGetSelectionOwner(xw.dpy, clipboard) != xw.win) {
+			free(xsel.clipboard);
+			xsel.clipboard = NULL;
+		}
 	}
 }
 
@@ -297,6 +305,7 @@ void
 clippaste(const Arg *dummy)
 {
 	Atom clipboard;
+	(void)dummy;
 
 	clipboard = XInternAtom(xw.dpy, "CLIPBOARD", 0);
 	XConvertSelection(xw.dpy, clipboard, xsel.xtarget, clipboard,
@@ -306,6 +315,7 @@ clippaste(const Arg *dummy)
 void
 selpaste(const Arg *dummy)
 {
+	(void)dummy;
 	XConvertSelection(xw.dpy, XA_PRIMARY, xsel.xtarget, XA_PRIMARY,
 			xw.win, CurrentTime);
 }
@@ -313,18 +323,16 @@ selpaste(const Arg *dummy)
 void
 numlock(const Arg *dummy)
 {
+	(void)dummy;
 	win.mode ^= MODE_NUMLOCK;
 }
 
 void
 changealpha(const Arg *arg)
 {
-	if((alpha > 0 && arg->f < 0) || (alpha < 1 && arg->f > 0))
-		alpha += arg->f;
+	alpha += arg->f;
 	alpha = clamp(alpha, 0.0, 1.0);
- 	alphaUnfocus = clamp(alpha-alphaOffset, 0.0, 1.0);
-
-	xloadcols();
+	xloadalpha();
 	redraw();
 }
 
@@ -352,6 +360,7 @@ void
 zoomreset(const Arg *arg)
 {
 	Arg larg;
+	(void)arg;
 
 	if (defaultfontsize > 0) {
 		larg.f = defaultfontsize;
@@ -382,10 +391,11 @@ evrow(XEvent *e)
 }
 
 float
-clamp(float value, float lower, float upper) {
-	if(value < lower)
+clamp(float value, float lower, float upper)
+{
+	if (value < lower)
 		return lower;
-	if(value > upper)
+	if (value > upper)
 		return upper;
 	return value;
 }
@@ -396,7 +406,7 @@ mousesel(XEvent *e, int done)
 	int type, seltype = SEL_REGULAR;
 	uint state = e->xbutton.state & ~(Button1Mask | forcemousemod);
 
-	for (type = 1; type < LEN(selmasks); ++type) {
+	for (type = 1; type < (int)LEN(selmasks); ++type) {
 		if (match(selmasks[type], state)) {
 			seltype = type;
 			break;
@@ -405,6 +415,29 @@ mousesel(XEvent *e, int done)
 	selextend(evcol(e), evrow(e), seltype, done);
 	if (done)
 		setsel(getsel(), e->xbutton.time);
+}
+
+int
+openurlat(XEvent *e)
+{
+	char *url;
+	pid_t child;
+
+	if (!match(urlclickmod, e->xbutton.state))
+		return 0;
+	url = geturl(evcol(e), evrow(e));
+	if (!url)
+		return 0;
+
+	child = fork();
+	if (child == 0) {
+		close(ConnectionNumber(xw.dpy));
+		setsid();
+		execlp(urlopener, urlopener, url, (char *)NULL);
+		_exit(127);
+	}
+	free(url);
+	return child > 0;
 }
 
 void
@@ -511,6 +544,10 @@ bpress(XEvent *e)
 
 	if (1 <= btn && btn <= 11)
 		buttons |= 1 << (btn-1);
+	if (btn == Button1 && openurlat(e)) {
+		urlclicked = 1;
+		return;
+	}
 
 	if (IS_SET(MODE_MOUSE) && !(e->xbutton.state & forcemousemod)) {
 		mousereport(e);
@@ -570,8 +607,14 @@ selnotify(XEvent *e)
 	else if (e->type == PropertyNotify)
 		property = e->xproperty.atom;
 
-	if (property == None)
+	if (property == None) {
+		if (e->type == SelectionNotify &&
+		    e->xselection.target != XA_STRING)
+			XConvertSelection(xw.dpy, e->xselection.selection, XA_STRING,
+			                  e->xselection.selection, xw.win,
+			                  e->xselection.time);
 		return;
+	}
 
 	do {
 		if (XGetWindowProperty(xw.dpy, xw.win, property, ofs,
@@ -592,6 +635,12 @@ selnotify(XEvent *e)
 			MODBIT(xw.attrs.event_mask, 0, PropertyChangeMask);
 			XChangeWindowAttributes(xw.dpy, xw.win, CWEventMask,
 					&xw.attrs);
+			if (xsel.incrpaste)
+				ttywrite("\033[201~", 6, 0);
+			xsel.incr = xsel.incrpaste = 0;
+			XFree(data);
+			XDeleteProperty(xw.dpy, xw.win, property);
+			return;
 		}
 
 		if (type == incratom) {
@@ -603,12 +652,17 @@ selnotify(XEvent *e)
 			MODBIT(xw.attrs.event_mask, 1, PropertyChangeMask);
 			XChangeWindowAttributes(xw.dpy, xw.win, CWEventMask,
 					&xw.attrs);
+			xsel.incr = 1;
+			xsel.incrpaste = IS_SET(MODE_BRCKTPASTE);
+			if (xsel.incrpaste)
+				ttywrite("\033[200~", 6, 0);
 
 			/*
 			 * Deleting the property is the transfer start signal.
 			 */
-			XDeleteProperty(xw.dpy, xw.win, (int)property);
-			continue;
+			XFree(data);
+			XDeleteProperty(xw.dpy, xw.win, property);
+			return;
 		}
 
 		/*
@@ -624,10 +678,11 @@ selnotify(XEvent *e)
 			*repl++ = '\r';
 		}
 
-		if (IS_SET(MODE_BRCKTPASTE) && ofs == 0)
+		if (!xsel.incr && IS_SET(MODE_BRCKTPASTE) && ofs == 0)
 			ttywrite("\033[200~", 6, 0);
-		ttywrite((char *)data, nitems * format / 8, 1);
-		if (IS_SET(MODE_BRCKTPASTE) && rem == 0)
+		if (nitems > 0)
+			ttywrite((char *)data, nitems * format / 8, 1);
+		if (!xsel.incr && IS_SET(MODE_BRCKTPASTE) && rem == 0)
 			ttywrite("\033[201~", 6, 0);
 		XFree(data);
 		/* number of 32-bit chunks returned */
@@ -638,7 +693,7 @@ selnotify(XEvent *e)
 	 * Deleting the property again tells the selection owner to send the
 	 * next data chunk in the property.
 	 */
-	XDeleteProperty(xw.dpy, xw.win, (int)property);
+	XDeleteProperty(xw.dpy, xw.win, property);
 }
 
 void
@@ -650,15 +705,25 @@ xclipcopy(void)
 void
 selclear_(XEvent *e)
 {
-	selclear();
+	Atom clipboard = XInternAtom(xw.dpy, "CLIPBOARD", 0);
+
+	if (e->xselectionclear.selection == XA_PRIMARY) {
+		free(xsel.primary);
+		xsel.primary = NULL;
+		selclear();
+	} else if (e->xselectionclear.selection == clipboard) {
+		free(xsel.clipboard);
+		xsel.clipboard = NULL;
+	}
 }
 
 void
 selrequest(XEvent *e)
 {
 	XSelectionRequestEvent *xsre;
-	XSelectionEvent xev;
-	Atom xa_targets, string, clipboard;
+	XSelectionEvent xev = {0};
+	Atom xa_targets, clipboard, text, textplain, textplainutf8;
+	Atom supported[6], proptype;
 	char *seltext;
 
 	xsre = (XSelectionRequestEvent *) e;
@@ -674,14 +739,23 @@ selrequest(XEvent *e)
 	xev.property = None;
 
 	xa_targets = XInternAtom(xw.dpy, "TARGETS", 0);
+	text = XInternAtom(xw.dpy, "TEXT", 0);
+	textplain = XInternAtom(xw.dpy, "text/plain", 0);
+	textplainutf8 = XInternAtom(xw.dpy, "text/plain;charset=utf-8", 0);
 	if (xsre->target == xa_targets) {
-		/* respond with the supported type */
-		string = xsel.xtarget;
+		supported[0] = xa_targets;
+		supported[1] = xsel.xtarget;
+		supported[2] = XA_STRING;
+		supported[3] = text;
+		supported[4] = textplain;
+		supported[5] = textplainutf8;
 		XChangeProperty(xsre->display, xsre->requestor, xsre->property,
 				XA_ATOM, 32, PropModeReplace,
-				(uchar *) &string, 1);
+				(uchar *)supported, LEN(supported));
 		xev.property = xsre->property;
-	} else if (xsre->target == xsel.xtarget || xsre->target == XA_STRING) {
+	} else if (xsre->target == xsel.xtarget || xsre->target == XA_STRING ||
+	           xsre->target == text || xsre->target == textplain ||
+	           xsre->target == textplainutf8) {
 		/*
 		 * xith XA_STRING non ascii characters may be incorrect in the
 		 * requestor. It is not our problem, use utf8.
@@ -695,11 +769,12 @@ selrequest(XEvent *e)
 			fprintf(stderr,
 				"Unhandled clipboard selection 0x%lx\n",
 				xsre->selection);
-			return;
+			seltext = NULL;
 		}
 		if (seltext != NULL) {
+			proptype = xsre->target == text ? xsel.xtarget : xsre->target;
 			XChangeProperty(xsre->display, xsre->requestor,
-					xsre->property, xsre->target,
+					xsre->property, proptype,
 					8, PropModeReplace,
 					(uchar *)seltext, strlen(seltext));
 			xev.property = xsre->property;
@@ -707,7 +782,8 @@ selrequest(XEvent *e)
 	}
 
 	/* all done, send a notification to the listener */
-	if (!XSendEvent(xsre->display, xsre->requestor, 1, 0, (XEvent *) &xev))
+	if (!XSendEvent(xsre->display, xsre->requestor, False, 0,
+	                (XEvent *)&xev))
 		fprintf(stderr, "Error sending SelectionNotify event\n");
 }
 
@@ -721,8 +797,13 @@ setsel(char *str, Time t)
 	xsel.primary = str;
 
 	XSetSelectionOwner(xw.dpy, XA_PRIMARY, xw.win, t);
-	if (XGetSelectionOwner(xw.dpy, XA_PRIMARY) != xw.win)
+	if (XGetSelectionOwner(xw.dpy, XA_PRIMARY) != xw.win) {
+		free(xsel.primary);
+		xsel.primary = NULL;
 		selclear();
+	} else if (copyonselect) {
+		clipcopy(NULL);
+	}
 }
 
 void
@@ -738,6 +819,10 @@ brelease(XEvent *e)
 
 	if (1 <= btn && btn <= 11)
 		buttons &= ~(1 << (btn-1));
+	if (btn == Button1 && urlclicked) {
+		urlclicked = 0;
+		return;
+	}
 
 	if (IS_SET(MODE_MOUSE) && !(e->xbutton.state & forcemousemod)) {
 		mousereport(e);
@@ -753,9 +838,26 @@ brelease(XEvent *e)
 void
 bmotion(XEvent *e)
 {
+	Arg scroll;
+	int distance;
+
+	if (urlclicked)
+		return;
 	if (IS_SET(MODE_MOUSE) && !(e->xbutton.state & forcemousemod)) {
 		mousereport(e);
 		return;
+	}
+	if (!(buttons & 1))
+		return;
+
+	if (e->xmotion.y < borderpx) {
+		distance = borderpx - e->xmotion.y;
+		scroll.i = MIN(5, 1 + distance / win.ch);
+		kscrollup(&scroll);
+	} else if (e->xmotion.y >= borderpx + win.th) {
+		distance = e->xmotion.y - (borderpx + win.th) + 1;
+		scroll.i = MIN(5, 1 + distance / win.ch);
+		kscrolldown(&scroll);
 	}
 
 	mousesel(e, 0);
@@ -827,11 +929,13 @@ xloadcolor(int i, const char *name, Color *ncolor)
 	return XftColorAllocName(xw.dpy, xw.vis, xw.cmap, name, ncolor);
 }
 
-void
+static void
 xloadalpha(void)
 {
-	float const usedAlpha = focused ? alpha : alphaUnfocus;
-	if (opt_alpha) alpha = strtof(opt_alpha, NULL);
+	float usedAlpha;
+
+	alphaUnfocus = clamp(alpha - alphaOffset, 0.0, 1.0);
+	usedAlpha = focused ? alpha : alphaUnfocus;
 	dc.col[defaultbg].color.alpha = (unsigned short)(0xffff * usedAlpha);
 	dc.col[defaultbg].pixel &= 0x00FFFFFF;
 	dc.col[defaultbg].pixel |= (unsigned char)(0xff * usedAlpha) << 24;
@@ -840,21 +944,23 @@ xloadalpha(void)
 void
 xloadcols(void)
 {
-	int i;
+	size_t i;
 	static int loaded;
-	Color *cp;
 
-	if (!loaded) {
+	if (loaded) {
+		for (i = 0; i < dc.collen; i++)
+			XftColorFree(xw.dpy, xw.vis, xw.cmap, &dc.col[i]);
+	} else {
 		dc.collen = 1 + (defaultbg = MAX(LEN(colorname), 256));
 		dc.col = xmalloc(dc.collen * sizeof(Color));
 	}
 
 	for (i = 0; i+1 < dc.collen; i++)
-		if (!xloadcolor(i, NULL, &dc.col[i])) {
+		if (!xloadcolor((int)i, NULL, &dc.col[i])) {
 			if (colorname[i])
 				die("could not allocate color '%s'\n", colorname[i]);
 			else
-				die("could not allocate color %d\n", i);
+				die("could not allocate color %zu\n", i);
 		}
 
 	if (dc.collen) // cannot die, as the color is already loaded.
@@ -867,7 +973,7 @@ xloadcols(void)
 int
 xgetcolor(int x, unsigned char *r, unsigned char *g, unsigned char *b)
 {
-	if (!BETWEEN(x, 0, dc.collen))
+	if (x < 0 || (size_t)x >= dc.collen)
 		return 1;
 
 	*r = dc.col[x].color.red >> 8;
@@ -880,16 +986,34 @@ xgetcolor(int x, unsigned char *r, unsigned char *g, unsigned char *b)
 int
 xsetcolorname(int x, const char *name)
 {
-	Color ncolor;
+	Color basecolor, ncolor;
+	int syncbackground;
 
-	if (!BETWEEN(x, 0, dc.collen))
+	if (x < 0 || (size_t)x >= dc.collen)
 		return 1;
+	syncbackground = (unsigned int)x == defaultbg &&
+	                 defaultbg != background;
 
-	if (!xloadcolor(x, name, &ncolor))
+	if (!xloadcolor(!name && (unsigned int)x == defaultbg ?
+	                (int)background : x,
+	                name, &ncolor))
 		return 1;
+	/* Keep the opaque background alias current for themed selection text. */
+	if (syncbackground &&
+	    !XftColorAllocValue(xw.dpy, xw.vis, xw.cmap,
+	                        &ncolor.color, &basecolor)) {
+		XftColorFree(xw.dpy, xw.vis, xw.cmap, &ncolor);
+		return 1;
+	}
 
 	XftColorFree(xw.dpy, xw.vis, xw.cmap, &dc.col[x]);
 	dc.col[x] = ncolor;
+	if (syncbackground) {
+		XftColorFree(xw.dpy, xw.vis, xw.cmap, &dc.col[background]);
+		dc.col[background] = basecolor;
+	}
+	if ((unsigned int)x == defaultbg)
+		xloadalpha();
 
 	return 0;
 }
@@ -1225,7 +1349,7 @@ ximopen(Display *dpy)
 	XIMCallback imdestroy = { .client_data = NULL, .callback = ximdestroy };
 	XICCallback icdestroy = { .client_data = NULL, .callback = xicdestroy };
 
-	xw.ime.xim = XOpenIM(xw.dpy, NULL, NULL, NULL);
+	xw.ime.xim = XOpenIM(dpy, NULL, NULL, NULL);
 	if (xw.ime.xim == NULL)
 		return 0;
 
@@ -1252,6 +1376,8 @@ ximopen(Display *dpy)
 void
 ximinstantiate(Display *dpy, XPointer client, XPointer call)
 {
+	(void)client;
+	(void)call;
 	if (ximopen(dpy))
 		XUnregisterIMInstantiateCallback(xw.dpy, NULL, NULL, NULL,
 		                                 ximinstantiate, NULL);
@@ -1260,6 +1386,9 @@ ximinstantiate(Display *dpy, XPointer client, XPointer call)
 void
 ximdestroy(XIM xim, XPointer client, XPointer call)
 {
+	(void)xim;
+	(void)client;
+	(void)call;
 	xw.ime.xim = NULL;
 	XRegisterIMInstantiateCallback(xw.dpy, NULL, NULL, NULL,
 	                               ximinstantiate, NULL);
@@ -1269,6 +1398,9 @@ ximdestroy(XIM xim, XPointer client, XPointer call)
 int
 xicdestroy(XIC xim, XPointer client, XPointer call)
 {
+	(void)xim;
+	(void)client;
+	(void)call;
 	xw.ime.xic = NULL;
 	return 1;
 }
@@ -1288,14 +1420,19 @@ xinit(int cols, int rows)
 
 	if (!(opt_embed && (parent = strtol(opt_embed, NULL, 0)))) {
 		parent = XRootWindow(xw.dpy, xw.scr);
-		xw.depth = 32;
+		if (XMatchVisualInfo(xw.dpy, xw.scr, 32, TrueColor, &vis)) {
+			xw.depth = vis.depth;
+			xw.vis = vis.visual;
+		} else {
+			xw.depth = DefaultDepth(xw.dpy, xw.scr);
+			xw.vis = DefaultVisual(xw.dpy, xw.scr);
+		}
 	} else {
-		XGetWindowAttributes(xw.dpy, parent, &attr);
+		if (!XGetWindowAttributes(xw.dpy, parent, &attr))
+			die("could not inspect embed parent\n");
 		xw.depth = attr.depth;
+		xw.vis = attr.visual;
 	}
-
-	XMatchVisualInfo(xw.dpy, xw.scr, xw.depth, TrueColor, &vis);
-	xw.vis = vis.visual;
 
 	/* font */
 	if (!FcInit())
@@ -1543,9 +1680,10 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 	int charlen = len * ((base.mode & ATTR_WIDE) ? 2 : 1);
 	int winx = borderpx + x * win.cw, winy = borderpx + y * win.ch,
 	    width = charlen * win.cw;
-	Color *fg, *bg, *temp, revfg, revbg, truefg, truebg;
-	XRenderColor colfg, colbg;
+	Color *fg, *bg, *ul, *temp, revfg, revbg, truefg, truebg, trueul;
+	XRenderColor colfg, colbg, colul;
 	XRectangle r;
+	int i, uy;
 
 	/* Fallback on color display for attributes not supported by the font */
 	if (base.mode & ATTR_ITALIC && base.mode & ATTR_BOLD) {
@@ -1661,15 +1799,59 @@ xdrawglyphfontspecs(const XftGlyphFontSpec *specs, Glyph base, int len, int x, i
 		XftDrawGlyphFontSpec(xw.draw, fg, specs, len);
 	}
 
-	/* Render underline and strikethrough. */
+	/* Render modern underline styles and strikethrough. */
 	if (base.mode & ATTR_UNDERLINE) {
-		XftDrawRect(xw.draw, fg, winx, winy + dc.font.ascent + 1, width, 1);
+		ul = fg;
+		if (base.ucolor != UNDERLINE_DEFAULT &&
+		    !(base.mode & ATTR_INVISIBLE)) {
+			if (IS_TRUECOL(base.ucolor)) {
+				colul.alpha = 0xffff;
+				colul.red = TRUERED(base.ucolor);
+				colul.green = TRUEGREEN(base.ucolor);
+				colul.blue = TRUEBLUE(base.ucolor);
+				XftColorAllocValue(xw.dpy, xw.vis, xw.cmap,
+				                   &colul, &trueul);
+				ul = &trueul;
+			} else if (base.ucolor < dc.collen) {
+				ul = &dc.col[base.ucolor];
+			}
+		}
+		uy = MIN(winy + win.ch - 3,
+		         winy + (int)(dc.font.ascent * chscale) + 1);
+		switch (base.ustyle) {
+		case 2: /* double */
+			XftDrawRect(xw.draw, ul, winx, uy - 1, width, 1);
+			XftDrawRect(xw.draw, ul, winx, uy + 1, width, 1);
+			break;
+		case 3: /* curly */
+			for (i = 0; i < width; i++) {
+				static const int wave[] = { 1, 0, 1, 2 };
+				XftDrawRect(xw.draw, ul, winx + i,
+				            uy - 1 + wave[i % LEN(wave)], 1, 1);
+			}
+			break;
+		case 4: /* dotted */
+			for (i = 0; i < width; i += 2)
+				XftDrawRect(xw.draw, ul, winx + i, uy, 1, 1);
+			break;
+		case 5: /* dashed */
+			for (i = 0; i < width; i += 5)
+				XftDrawRect(xw.draw, ul, winx + i, uy,
+				            MIN(3, width - i), 1);
+			break;
+		case 1: /* single */
+		default:
+			XftDrawRect(xw.draw, ul, winx, uy, width, 1);
+			break;
+		}
 	}
 
 	if (base.mode & ATTR_STRUCK) {
 		XftDrawRect(xw.draw, fg, winx, winy + 2 * dc.font.ascent * chscale / 3,
 				width, 1);
 	}
+	if (base.mode & ATTR_OVERLINE)
+		XftDrawRect(xw.draw, fg, winx, winy + 1, width, 1);
 
 	/* Reset clip to none. */
 	XftDrawSetClip(xw.draw, 0);
@@ -1704,7 +1886,8 @@ xdrawcursor(int cx, int cy, Glyph g, int ox, int oy, Glyph og, Line line, int le
 	/*
 	 * Select the right color for the right mode.
 	 */
-	g.mode &= ATTR_BOLD|ATTR_ITALIC|ATTR_UNDERLINE|ATTR_STRUCK|ATTR_WIDE|ATTR_BOXDRAW;
+	g.mode &= ATTR_BOLD|ATTR_ITALIC|ATTR_UNDERLINE|ATTR_STRUCK|ATTR_OVERLINE|
+	          ATTR_WIDE|ATTR_BOXDRAW;
 
 	if (IS_SET(MODE_REVERSE)) {
 		g.mode |= ATTR_REVERSE;
@@ -1788,6 +1971,8 @@ xseticontitle(char *p)
 {
 	XTextProperty prop;
 	DEFAULT(p, opt_title);
+	if (p[0] == '\0')
+		p = opt_title;
 
 	if (Xutf8TextListToTextProperty(xw.dpy, &p, 1, XUTF8StringStyle,
 	                                &prop) != Success)
@@ -1802,6 +1987,8 @@ xsettitle(char *p)
 {
 	XTextProperty prop;
 	DEFAULT(p, opt_title);
+	if (p[0] == '\0')
+		p = opt_title;
 
 	if (Xutf8TextListToTextProperty(xw.dpy, &p, 1, XUTF8StringStyle,
 	                                &prop) != Success)
@@ -1830,8 +2017,16 @@ xdrawline(Line line, int x1, int y1, int x2)
 		new = line[x];
 		if (new.mode == ATTR_WDUMMY)
 			continue;
-		if (selected(x, y1))
-			new.mode ^= ATTR_REVERSE;
+		if (new.link && !(new.mode & ATTR_UNDERLINE) &&
+		    BETWEEN(hyperlinkstyle, 1, 5)) {
+			new.mode |= ATTR_UNDERLINE;
+			new.ustyle = hyperlinkstyle;
+		}
+		if (selected(x, y1)) {
+			new.mode &= ~ATTR_REVERSE;
+			new.fg = selectionfg;
+			new.bg = selectionbg;
+		}
 		if (i > 0 && ATTRCMP(base, new)) {
 			xdrawglyphfontspecs(specs, base, i, ox, y1);
 			specs += i;
@@ -1873,6 +2068,7 @@ xximspot(int x, int y)
 void
 expose(XEvent *ev)
 {
+	(void)ev;
 	redraw();
 }
 
@@ -1887,6 +2083,7 @@ visibility(XEvent *ev)
 void
 unmap(XEvent *ev)
 {
+	(void)ev;
 	win.mode &= ~MODE_VISIBLE;
 }
 
@@ -1951,7 +2148,7 @@ focus(XEvent *ev)
 			ttywrite("\033[I", 3, 0);
 		if (!focused) {
 			focused = 1;
-			xloadcols();
+			xloadalpha();
 			tfulldirt();
 		}
 	} else {
@@ -1962,7 +2159,7 @@ focus(XEvent *ev)
 			ttywrite("\033[O", 3, 0);
 		if (focused) {
 			focused = 0;
-			xloadcols();
+			xloadalpha();
 			tfulldirt();
 		}
 	}
@@ -1981,7 +2178,7 @@ kmap(KeySym k, uint state)
 	int i;
 
 	/* Check for mapped keys out of X11 function keys. */
-	for (i = 0; i < LEN(mappedkeys); i++) {
+	for (i = 0; i < (int)LEN(mappedkeys); i++) {
 		if (mappedkeys[i] == k)
 			break;
 	}
@@ -2015,7 +2212,7 @@ void
 kpress(XEvent *ev)
 {
 	XKeyEvent *e = &ev->xkey;
-	KeySym ksym;
+	KeySym ksym = NoSymbol;
 	char *buf = NULL, *customkey;
 	int len = 0;
 	int buf_size = 64;
@@ -2098,7 +2295,7 @@ cmessage(XEvent *e)
 		} else if (e->xclient.data.l[1] == XEMBED_FOCUS_OUT) {
 			win.mode &= ~MODE_FOCUSED;
 		}
-	} else if (e->xclient.data.l[0] == xw.wmdeletewin) {
+	} else if ((Atom)e->xclient.data.l[0] == xw.wmdeletewin) {
 		ttyhangup();
 		exit(0);
 	}
@@ -2143,6 +2340,7 @@ run(void)
 	cresize(w, h);
 
 	for (timeout = -1, drawing = 0, lastblink = (struct timespec){0};;) {
+		ttyreap();
 		FD_ZERO(&rfd);
 		FD_SET(ttyfd, &rfd);
 		FD_SET(xfd, &rfd);
@@ -2155,8 +2353,10 @@ run(void)
 		tv = timeout >= 0 ? &seltv : NULL;
 
 		if (pselect(MAX(xfd, ttyfd)+1, &rfd, NULL, NULL, tv, NULL) < 0) {
-			if (errno == EINTR)
+			if (errno == EINTR) {
+				ttyreap();
 				continue;
+			}
 			die("select failed: %s\n", strerror(errno));
 		}
 		clock_gettime(CLOCK_MONOTONIC, &now);
@@ -2196,6 +2396,11 @@ run(void)
 				continue;  /* we have time, try to find idle */
 		}
 
+		if (drawing && tinsync(su_timeout)) {
+			timeout = MAX(minlatency, 1);
+			continue;
+		}
+
 		/* idle detected or maxlatency exhausted -> draw */
 		timeout = -1;
 		if (blinktimeout && tattrset(ATTR_BLINK)) {
@@ -2220,8 +2425,15 @@ int
 resource_load(XrmDatabase db, char *name, enum resource_type rtype, void *dst)
 {
 	char **sdst = dst;
+	char *end;
+	double dvalue;
+	float fvalue;
 	int *idst = dst;
+	long ivalue;
+	unsigned long uvalue;
+	unsigned int *udst = dst;
 	float *fdst = dst;
+	double *ddst = dst;
 
 	char fullname[256];
 	char fullclass[256];
@@ -2241,10 +2453,35 @@ resource_load(XrmDatabase db, char *name, enum resource_type rtype, void *dst)
 		*sdst = ret.addr;
 		break;
 	case INTEGER:
-		*idst = strtoul(ret.addr, NULL, 10);
+		errno = 0;
+		ivalue = strtol(ret.addr, &end, 10);
+		if (errno || end == ret.addr || *end ||
+		    ivalue < INT_MIN || ivalue > INT_MAX)
+			return 1;
+		*idst = (int)ivalue;
 		break;
 	case FLOAT:
-		*fdst = strtof(ret.addr, NULL);
+		errno = 0;
+		fvalue = strtof(ret.addr, &end);
+		if (errno || end == ret.addr || *end)
+			return 1;
+		*fdst = fvalue;
+		break;
+	case DOUBLE:
+		errno = 0;
+		dvalue = strtod(ret.addr, &end);
+		if (errno || end == ret.addr || *end)
+			return 1;
+		*ddst = dvalue;
+		break;
+	case UNSIGNED:
+		if (ret.addr[0] == '-')
+			return 1;
+		errno = 0;
+		uvalue = strtoul(ret.addr, &end, 10);
+		if (errno || end == ret.addr || *end || uvalue > UINT_MAX)
+			return 1;
+		*udst = (unsigned int)uvalue;
 		break;
 	}
 	return 0;
@@ -2270,11 +2507,11 @@ config_init(void)
 void
 usage(void)
 {
-	die("usage: %s [-aiv] [-c class] [-f font] [-g geometry]"
+	die("usage: %s [-aiv] [-A alpha] [-c class] [-f font] [-g geometry]"
 	    " [-n name] [-o file]\n"
 	    "          [-T title] [-t title] [-w windowid]"
 	    " [[-e] command [args ...]]\n"
-	    "       %s [-aiv] [-c class] [-f font] [-g geometry]"
+	    "       %s [-aiv] [-A alpha] [-c class] [-f font] [-g geometry]"
 	    " [-n name] [-o file]\n"
 	    "          [-T title] [-t title] [-w windowid] -l line"
 	    " [stty_args ...]\n", argv0, argv0);
@@ -2283,6 +2520,9 @@ usage(void)
 int
 main(int argc, char *argv[])
 {
+	char *end;
+	float requested;
+
 	xw.l = xw.t = 0;
 	xw.isfixed = False;
 	xsetcursor(cursorshape);
@@ -2348,10 +2588,42 @@ run:
 		die("Can't open display\n");
 
 	config_init();
+	if (opt_alpha) {
+		errno = 0;
+		requested = strtof(opt_alpha, &end);
+		if (errno || end == opt_alpha || *end || !isfinite(requested))
+			die("invalid alpha value: %s\n", opt_alpha);
+		alpha = requested;
+	}
 	cols = MAX(cols, 1);
 	rows = MAX(rows, 1);
 	defaultbg = MAX(LEN(colorname), 256);
-	alphaUnfocus = alpha-alphaOffset;
+	if (!isfinite(minlatency) || minlatency < 0)
+		minlatency = 2;
+	if (!isfinite(maxlatency) || maxlatency < 1)
+		maxlatency = 33;
+	minlatency = MIN(minlatency, maxlatency);
+	if (!isfinite(alpha))
+		alpha = 0.8;
+	if (!isfinite(alphaOffset))
+		alphaOffset = 0;
+	if (!isfinite(cwscale) || cwscale <= 0)
+		cwscale = 1;
+	if (!isfinite(chscale) || chscale <= 0)
+		chscale = 1;
+	if (tabspaces == 0 || tabspaces > INT_MAX)
+		tabspaces = 8;
+	if (su_timeout > 60000)
+		su_timeout = 200;
+	if (!BETWEEN(hyperlinkstyle, 0, 5))
+		hyperlinkstyle = 4;
+	if (borderpx < 0)
+		borderpx = 0;
+	LIMIT(bellvolume, -100, 100);
+	copyonselect = !!copyonselect;
+	allowosc52 = !!allowosc52;
+	alpha = clamp(alpha, 0.0, 1.0);
+	alphaUnfocus = clamp(alpha - alphaOffset, 0.0, 1.0);
 	tnew(cols, rows);
 	xinit(cols, rows);
 	xsetenv();
@@ -2360,4 +2632,3 @@ run:
 
 	return 0;
 }
-
