@@ -2368,6 +2368,10 @@ run(void)
 		while (XPending(xw.dpy)) {
 			xev = 1;
 			XNextEvent(xw.dpy, &ev);
+			/* Use the first XKB group (Brazilian) for terminal input.
+			 * Do this before XIM handles composition and dead keys. */
+			if (ev.type == KeyPress || ev.type == KeyRelease)
+				ev.xkey.state &= ~XK_SWITCH_MOD;
 			if (XFilterEvent(&ev, None))
 				continue;
 			if (handler[ev.type])
