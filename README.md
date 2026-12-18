@@ -32,6 +32,18 @@ The resize behavior remains this build's established non-reflowing model. That
 keeps full-screen applications and mouse coordinates predictable and avoids
 replacing the heavily customized history/resize core with a large reflow patch.
 
+## Keyboard layouts
+
+By default, st uses the first XKB group for keyboard input. This keeps
+shell commands and file manager shortcuts on the Brazilian layout when
+`change_lang` selects another language in the second group.
+
+This build exports `ST_XKB_MODE=7711`. On the alternate screen a program
+can send `CSI ? 7711 h` to use the active XKB group for typing and
+`CSI ? 7711 l` to return to the first group. Ctrl and Alt shortcuts keep
+using the first group. The setting is local to the window and clears on
+terminal reset or when leaving the alternate screen.
+
 ## Shortcuts
 
 | Action | Shortcut |

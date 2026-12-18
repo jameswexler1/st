@@ -1908,6 +1908,9 @@ tsetmode(int priv, int set, const int *args, int narg)
 			case 1034: /* 1034: enable 8-bit mode for keyboard input */
 				xsetmode(set, MODE_8BIT);
 				break;
+			case 7711: /* Local extension: use the active XKB group for text. */
+				xsetmode(set && IS_SET(MODE_ALTSCREEN), MODE_XKBGROUP);
+				break;
 			case 2026: /* synchronized output */
 				tsync(set);
 				break;
@@ -1920,6 +1923,8 @@ tsetmode(int priv, int set, const int *args, int narg)
 			case 1047:
 				if (!allowaltscreen)
 					break;
+				if (!set)
+					xsetmode(0, MODE_XKBGROUP);
 				alt = IS_SET(MODE_ALTSCREEN);
 				if (alt) {
 					tclearregion(0, 0, term.col-1,
@@ -2819,7 +2824,7 @@ eschandle(uchar ascii)
 		resettitle();
 		xloadcols();
 		xsetmode(0, MODE_HIDE);
-		xsetmode(0, MODE_BRCKTPASTE);
+		xsetmode(0, MODE_BRCKTPASTE | MODE_XKBGROUP);
 		break;
 	case '=': /* DECPAM -- Application keypad */
 		xsetmode(1, MODE_APPKEYPAD);

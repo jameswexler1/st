@@ -1964,6 +1964,7 @@ xsetenv(void)
 
 	snprintf(buf, sizeof(buf), "%lu", xw.win);
 	setenv("WINDOWID", buf, 1);
+	setenv("ST_XKB_MODE", "7711", 1);
 }
 
 void
@@ -2368,9 +2369,10 @@ run(void)
 		while (XPending(xw.dpy)) {
 			xev = 1;
 			XNextEvent(xw.dpy, &ev);
-			/* Use the first XKB group (Brazilian) for terminal input.
-			 * Do this before XIM handles composition and dead keys. */
-			if (ev.type == KeyPress || ev.type == KeyRelease)
+			/* Keep shortcuts in group 0 even during multilingual input.
+			 * Select the group before XIM handles composition. */
+			if ((ev.type == KeyPress || ev.type == KeyRelease) &&
+			    (!IS_SET(MODE_XKBGROUP) || (ev.xkey.state & (ControlMask|Mod1Mask))))
 				ev.xkey.state &= ~XK_SWITCH_MOD;
 			if (XFilterEvent(&ev, None))
 				continue;
